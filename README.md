@@ -21,6 +21,12 @@
 
 Agent 会自动完成：下载代码、安装依赖、配置 MCP、注册 Skill。装完后提供账号密码即可开始使用。
 
+**一句话更新** — 已安装过？复制这句话让 Agent 更新：
+
+```
+帮我更新 Video Studio MCP：https://raw.githubusercontent.com/Joshuayang228/video-studio-mcp/master/docs/update.md
+```
+
 ---
 
 ### 手动安装
