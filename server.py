@@ -1,0 +1,678 @@
+"""
+AI 创作助手 MCP Server
+让 AI Agent（Cursor/Claude）直接调用视频/图片生成云服务。
+
+运行方式：python server.py（stdio transport）
+首次使用：在 Cursor 中说"登录"，提供用户名密码即可。
+"""
+import os
+import json
+from pathlib import Path
+from typing import Optional
+
+import httpx
+from mcp.server.fastmcp import FastMCP
+
+mcp = FastMCP("video-studio")
+
+CLOUD_BASE_URL = os.environ.get("CLOUD_BASE_URL", "http://1.12.224.119:8003").rstrip("/")
+REQUEST_TIMEOUT = 600.0
+ENV_FILE = Path(__file__).parent / ".env"
+
+
+def _load_token() -> str:
+    """从 .env 文件或环境变量加载 token"""
+    if os.environ.get("CLOUD_API_KEY"):
+        return os.environ["CLOUD_API_KEY"]
+    if ENV_FILE.exists():
+        for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith("CLOUD_API_KEY="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    return ""
+
+
+def _save_token(access_token: str, refresh_token: str = ""):
+    """保存 token 到 .env 文件"""
+    lines = []
+    if ENV_FILE.exists():
+        lines = ENV_FILE.read_text(encoding="utf-8").splitlines()
+
+    new_lines = []
+    found_key = False
+    found_refresh = False
+    for line in lines:
+        if line.strip().startswith("CLOUD_API_KEY="):
+            new_lines.append(f"CLOUD_API_KEY={access_token}")
+            found_key = True
+        elif line.strip().startswith("CLOUD_REFRESH_TOKEN="):
+            new_lines.append(f"CLOUD_REFRESH_TOKEN={refresh_token}")
+            found_refresh = True
+        else:
+            new_lines.append(line)
+    if not found_key:
+        new_lines.append(f"CLOUD_API_KEY={access_token}")
+    if not found_refresh and refresh_token:
+        new_lines.append(f"CLOUD_REFRESH_TOKEN={refresh_token}")
+
+    ENV_FILE.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+
+
+def _headers() -> dict:
+    token = _load_token()
+    return {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+
+
+async def _post(path: str, body: dict) -> dict:
+    """POST 请求到云端 API"""
+    url = f"{CLOUD_BASE_URL}{path}"
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+        resp = await client.post(url, json=body, headers=_headers())
+        if resp.status_code >= 400:
+            return {"error": True, "status_code": resp.status_code, "detail": resp.text[:500]}
+        return resp.json()
+
+
+async def _post_sse(path: str, body: dict) -> dict:
+    """POST 请求到 SSE 流式接口，等待最终结果"""
+    url = f"{CLOUD_BASE_URL}{path}"
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+        async with client.stream("POST", url, json=body, headers=_headers()) as resp:
+            if resp.status_code >= 400:
+                text = await resp.aread()
+                return {"error": True, "status_code": resp.status_code, "detail": text.decode()[:500]}
+            async for line in resp.aiter_lines():
+                if line.startswith("data: "):
+                    data_str = line[6:]
+                    try:
+                        parsed = json.loads(data_str)
+                        if parsed.get("error"):
+                            return parsed
+                        if parsed.get("data") or parsed.get("created"):
+                            return parsed
+                    except json.JSONDecodeError:
+                        pass
+                elif line.startswith("event: error"):
+                    continue
+            return {"error": True, "detail": "SSE stream ended without result"}
+
+
+async def _get(path: str) -> dict:
+    """GET 请求到云端 API"""
+    url = f"{CLOUD_BASE_URL}{path}"
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+        resp = await client.get(url, headers=_headers())
+        if resp.status_code >= 400:
+            return {"error": True, "status_code": resp.status_code, "detail": resp.text[:500]}
+        return resp.json()
+
+
+# ──────────────────────── 认证 ────────────────────────
+
+
+@mcp.tool()
+async def login(username: str, password: str) -> str:
+    """登录 AI 创作助手云端服务。登录后 token 会自动保存，后续无需再次登录。
+
+    参数：
+    - username: 用户名
+    - password: 密码
+    """
+    url = f"{CLOUD_BASE_URL}/api/auth/login"
+    async with httpx.AsyncClient(timeout=30) as client:
+        resp = await client.post(url, json={"username": username, "password": password})
+
+    if resp.status_code == 401:
+        return "登录失败：用户名或密码错误"
+    if resp.status_code >= 400:
+        return f"登录失败：{resp.text[:200]}"
+
+    data = resp.json()
+    access_token = data.get("access_token", "")
+    refresh_token = data.get("refresh_token", "")
+
+    if not access_token:
+        return f"登录异常：未返回 token，响应: {json.dumps(data, ensure_ascii=False)[:200]}"
+
+    _save_token(access_token, refresh_token)
+    return f"登录成功！token 已保存，后续操作无需再次登录。"
+
+
+@mcp.tool()
+async def whoami() -> str:
+    """查看当前登录状态和用户信息。"""
+    token = _load_token()
+    if not token:
+        return "未登录。请使用 login(username, password) 登录。"
+
+    result = await _get("/api/auth/me")
+    if isinstance(result, dict) and result.get("error"):
+        if result.get("status_code") == 401:
+            return "token 已过期，请重新登录。"
+        return f"查询失败: {result.get('detail', '未知错误')}"
+
+    name = result.get("display_name") or result.get("username", "未知")
+    balance = result.get("credits_balance", "未知")
+    return f"已登录：{name}，积分余额: {balance}"
+
+
+# ──────────────────────── 视频生成 ────────────────────────
+
+
+@mcp.tool()
+async def video_create(
+    prompt: str,
+    model: str = "sora2",
+    seconds: Optional[int] = None,
+    size: Optional[str] = None,
+    reference_image_url: Optional[str] = None,
+) -> str:
+    """创建 AI 视频。返回 video_id 用于后续查询状态和下载。
+
+    参数：
+    - prompt: 视频内容描述（中文）
+    - model: 模型名称（sora2/kling/veo/grok-video 等，用 list_models 查看可用模型）
+    - seconds: 视频时长秒数（sora2 支持 5/10/15/20）
+    - size: 视频尺寸（如 "1920x1080" 横屏, "1080x1920" 竖屏, "1024x1024" 方形）
+    - reference_image_url: 参考图片 URL（图生视频时使用）
+    """
+    if not _load_token():
+        return "未登录，请先使用 login(username, password) 登录。"
+
+    body = {"prompt": prompt, "model": model}
+    if seconds:
+        body["seconds"] = seconds
+    if size:
+        body["size"] = size
+    if reference_image_url:
+        body["reference_image_url"] = reference_image_url
+
+    result = await _post("/api/v1/videos", body)
+    if result.get("error"):
+        return f"创建失败: {result.get('detail', '未知错误')}"
+
+    video_id = result.get("id") or result.get("video_id", "")
+    return f"视频创建成功！video_id={video_id}，使用 video_status('{video_id}') 查询进度。"
+
+
+_reported_videos: set = set()
+
+
+async def _report_video_result(video_id: str, success: bool, error_message: str | None = None):
+    """向云端报告视频结果（成功/失败），失败时触发积分返还。每个 video_id 只报一次。"""
+    if video_id in _reported_videos:
+        return
+    _reported_videos.add(video_id)
+    try:
+        body = {"video_id": video_id, "success": success}
+        if error_message:
+            body["error_message"] = error_message
+        await _post("/api/v1/videos/report", body)
+    except Exception:
+        pass
+
+
+@mcp.tool()
+async def video_status(video_id: str) -> str:
+    """查询视频生成状态。
+
+    返回状态：queued（排队中）/ processing（生成中）/ succeeded（完成）/ failed（失败）
+    完成后使用 video_download 获取下载链接。
+    如果失败，会自动向云端报告以触发积分返还。
+    """
+    result = await _get(f"/api/v1/videos/{video_id}")
+    if result.get("error"):
+        return f"查询失败: {result.get('detail', '未知错误')}"
+
+    status = result.get("status", "unknown")
+    progress = result.get("progress", "")
+    info = f"状态: {status}"
+    if progress:
+        info += f"，进度: {progress}"
+    if status in ("completed", "succeeded"):
+        info += "\n视频已完成！使用 video_download 获取下载链接。"
+        # 报告成功
+        await _report_video_result(video_id, success=True)
+    elif status == "failed":
+        fail_reason = result.get("fail_reason") or result.get("error") or result.get("message", "未知")
+        info += f"\n失败原因: {fail_reason}"
+        # 报告失败 → 云端会返还积分
+        await _report_video_result(video_id, success=False, error_message=str(fail_reason)[:200])
+        info += "\n（已自动报告失败，积分将返还）"
+    return info
+
+
+@mcp.tool()
+async def video_download(video_id: str) -> str:
+    """获取已完成视频的下载链接。"""
+    # 优先从 status 接口取 download_url（content 端点可能不支持所有上游）
+    result = await _get(f"/api/v1/videos/{video_id}")
+    if not result.get("error"):
+        for key in ("download_url", "final_url", "detail_url", "url"):
+            url = result.get(key, "")
+            if url and url.startswith("http"):
+                return f"下载链接: {url}"
+        data = result.get("data", {})
+        url = data.get("video_url", "")
+        if url and url.startswith("http"):
+            return f"下载链接: {url}"
+
+    # 兜底：尝试 /content 端点
+    result2 = await _get(f"/api/v1/videos/{video_id}/content")
+    if not result2.get("error"):
+        for key in ("url", "video_url", "download_url"):
+            url = result2.get(key, "")
+            if url and url.startswith("http"):
+                return f"下载链接: {url}"
+
+    return f"获取失败: {json.dumps(result2 or result, ensure_ascii=False)[:300]}"
+
+
+# ──────────────────────── 图片生成 ────────────────────────
+
+
+@mcp.tool()
+async def image_generate(
+    prompt: str,
+    model: str = "gpt-image-2",
+    size: str = "1024x1024",
+    n: int = 1,
+    reference_image_url: Optional[str] = None,
+) -> str:
+    """生成 AI 图片。
+
+    参数：
+    - prompt: 图片描述
+    - model: 模型名称（默认 gpt-image-2，用 list_models 查看可用图片模型）
+    - size: 图片尺寸（如 "1024x1024", "1792x1024", "1024x1792"）
+    - n: 生成数量（1-4）
+    - reference_image_url: 参考图片 URL（图生图 / 风格参考时使用）
+    """
+    if not _load_token():
+        return "未登录，请先使用 login(username, password) 登录。"
+
+    body = {"prompt": prompt, "size": size, "n": n, "response_format": "url", "model": model}
+    if reference_image_url:
+        body["reference_images"] = [reference_image_url]
+
+    result = await _post_sse("/api/v1/images/generations", body)
+    if result.get("error"):
+        return f"生成失败: {result.get('detail', '未知错误')}"
+
+    data = result.get("data", [])
+    if not data:
+        return f"未返回图片数据，原始响应: {json.dumps(result, ensure_ascii=False)[:300]}"
+
+    import base64 as b64mod
+    from datetime import datetime
+
+    output_dir = Path(__file__).parent / "output"
+    output_dir.mkdir(exist_ok=True)
+
+    outputs = []
+    for i, item in enumerate(data):
+        url = item.get("url", "")
+        b64_data = item.get("b64_json", "")
+
+        # 上游可能把 base64 放在 url 字段（data URI 格式）
+        if url and url.startswith("data:"):
+            # data:image/png;base64,iVBOR... → 提取 base64 部分
+            if ";base64," in url:
+                b64_data = url.split(";base64,", 1)[1]
+                url = ""
+
+        if url and not url.startswith("data:"):
+            outputs.append(f"  {i+1}. {url}")
+        elif b64_data:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            filename = f"img_{timestamp}_{i+1}.png"
+            filepath = output_dir / filename
+            img_bytes = b64mod.b64decode(b64_data)
+            filepath.write_bytes(img_bytes)
+            abs_path = str(filepath.resolve())
+            outputs.append(f"  {i+1}. 已保存到: {abs_path}")
+        else:
+            outputs.append(f"  {i+1}. [无法解析的图片数据]")
+
+    return f"生成完成！共 {len(data)} 张图片:\n" + "\n".join(outputs)
+
+
+# ──────────────────────── 视频分析 ────────────────────────
+
+
+@mcp.tool()
+async def video_analyze(video_url: str, prompt: str = "") -> str:
+    """分析视频内容（使用 Gemini 多模态）。
+
+    参数：
+    - video_url: 视频文件 URL
+    - prompt: 分析指令（如"提取口播文案"、"分析视频结构和分镜"）
+
+    返回分析结果文本。
+    """
+    if not _load_token():
+        return "未登录，请先使用 login(username, password) 登录。"
+
+    # 通过 dispatch 获取 Gemini API Key
+    dispatch_result = await _post("/api/dispatch/request", {"service": "analysis"})
+    if dispatch_result.get("error"):
+        return f"获取分析服务失败: {dispatch_result.get('detail', '未知错误')}"
+
+    api_key = dispatch_result.get("api_key", "")
+    base_url = dispatch_result.get("base_url", "").rstrip("/")
+    model = dispatch_result.get("model", "gemini-2.0-flash")
+    ticket = dispatch_result.get("ticket", "")
+    path_template = dispatch_result.get("path_template", "/v1beta/models/{model}:generateContent")
+
+    path = path_template.format(model=model)
+    url = f"{base_url}{path}?key={api_key}"
+    body = {
+        "contents": [{
+            "parts": [
+                {"text": prompt or "请详细分析这个视频的内容、结构和口播文案"},
+                {"file_data": {"file_uri": video_url, "mime_type": "video/mp4"}},
+            ]
+        }]
+    }
+
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+        resp = await client.post(url, json=body)
+
+    # 报告结果给云端
+    await _post("/api/dispatch/report", {"ticket": ticket, "success": resp.status_code < 400})
+
+    if resp.status_code >= 400:
+        return f"分析失败 (HTTP {resp.status_code}): {resp.text[:300]}"
+
+    result = resp.json()
+    candidates = result.get("candidates", [])
+    texts = []
+    for cand in candidates:
+        parts = cand.get("content", {}).get("parts", [])
+        for part in parts:
+            if "text" in part:
+                texts.append(part["text"])
+    if texts:
+        return "\n".join(texts)
+    return f"未提取到文本，原始响应: {json.dumps(result, ensure_ascii=False)[:500]}"
+
+
+# ──────────────────────── 对话 ────────────────────────
+
+
+@mcp.tool()
+async def chat(message: str, model: str = "") -> str:
+    """与 AI 对话（文案创作、仿写、润色等）。
+
+    参数：
+    - message: 对话内容
+    - model: 模型（默认用系统配置的模型）
+    """
+    if not _load_token():
+        return "未登录，请先使用 login(username, password) 登录。"
+
+    body = {"messages": [{"role": "user", "content": message}], "stream": False}
+    if model:
+        body["model"] = model
+
+    result = await _post("/api/v1/chat/completions", body)
+    if result.get("error"):
+        return f"对话失败: {result.get('detail', '未知错误')}"
+
+    # OpenAI chat completions 格式
+    choices = result.get("choices", [])
+    if choices:
+        return choices[0].get("message", {}).get("content", "")
+    return result.get("reply", json.dumps(result, ensure_ascii=False)[:500])
+
+
+# ──────────────────────── 辅助工具 ────────────────────────
+
+
+@mcp.tool()
+async def list_models(service: str = "") -> str:
+    """查询可用模型及其支持的参数（尺寸、时长、积分消耗等）。
+
+    参数：
+    - service: 可选，筛选服务类型（video/image/chat/analysis），留空返回全部
+    """
+    if not _load_token():
+        return "未登录，请先使用 login(username, password) 登录。"
+
+    # 同时请求模型列表和参数配置
+    models_result = await _get("/api/models/available")
+    params_result = await _get("/api/models/params")
+
+    if isinstance(models_result, dict) and models_result.get("error"):
+        return f"查询失败: {models_result.get('detail', '未知错误')}"
+
+    if not isinstance(models_result, list):
+        return f"响应格式异常: {json.dumps(models_result, ensure_ascii=False)[:300]}"
+
+    # 构建参数索引
+    params_map = {}
+    if isinstance(params_result, list):
+        for p in params_result:
+            params_map[p.get("model", "")] = p
+
+    lines = []
+    for svc in models_result:
+        svc_name = svc.get("service", "")
+        if service and svc_name != service:
+            continue
+        models = svc.get("models", [])
+        default = svc.get("default_model", "")
+        lines.append(f"\n【{svc_name}】")
+        for m in models:
+            mark = " (默认)" if m == default else ""
+            info = params_map.get(m, {})
+            parts = [f"  - {m}{mark}"]
+            cost = info.get("cost")
+            if cost:
+                parts.append(f"积分:{cost}")
+            durations = info.get("durations")
+            if durations:
+                parts.append(f"时长:{'/'.join(str(d) for d in durations)}s")
+            sizes = info.get("sizes")
+            if sizes:
+                parts.append(f"尺寸:{','.join(sizes)}")
+            lines.append(" | ".join(parts))
+    return "可用模型:" + "\n".join(lines)
+
+
+@mcp.tool()
+async def check_balance() -> str:
+    """查询当前账户积分余额。"""
+    if not _load_token():
+        return "未登录，请先使用 login(username, password) 登录。"
+
+    result = await _get("/api/auth/me")
+    if isinstance(result, dict) and result.get("error"):
+        return f"查询失败: {result.get('detail', '未知错误')}"
+
+    balance = result.get("credits_balance", "未知")
+    name = result.get("display_name") or result.get("username", "")
+    return f"用户: {name}，积分余额: {balance}"
+
+
+# ──────────────────────── 内容下载 ────────────────────────
+
+
+MOBILE_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) EdgiOS/121.0.2277.107 "
+    "Version/17.0 Mobile/15E148 Safari/604.1"
+)
+DOWNLOADS_DIR = Path(__file__).parent / "downloads"
+
+
+@mcp.tool()
+async def download_video(url: str) -> str:
+    """下载抖音/小红书视频（无水印）。
+
+    参数：
+    - url: 分享链接或包含链接的文本（支持抖音短链、小红书链接等）
+
+    返回下载后的本地文件路径和视频信息。
+    """
+    import re
+    from urllib.parse import urlparse, parse_qs
+
+    DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
+    url_match = re.search(r'https?://[^\s]+', url)
+    if not url_match:
+        return "未找到有效链接"
+    link = url_match.group(0)
+
+    # 判断是否小红书
+    is_xhs = any(k in link for k in ['xiaohongshu.com', 'xhslink.com', 'xhs.cn'])
+
+    if is_xhs:
+        return await _download_with_ytdlp(link)
+
+    # 抖音：尝试主链路
+    try:
+        # 解析 video_id
+        async with httpx.AsyncClient(follow_redirects=True, timeout=30) as client:
+            resp = await client.get(link, headers={"User-Agent": MOBILE_UA})
+            full_url = str(resp.url)
+
+        parsed = urlparse(full_url)
+        modal_id = parse_qs(parsed.query).get("modal_id", [None])[0]
+        if modal_id and modal_id.isdigit():
+            video_id = modal_id
+        else:
+            final_url = full_url.split("?")[0].strip("/")
+            video_id = final_url.split("/")[-1]
+            if not video_id.isdigit():
+                match = re.search(r'/(?:video|note)/(\d+)', final_url)
+                video_id = match.group(1) if match else None
+
+        if not video_id:
+            return await _download_with_ytdlp(link)
+
+        # 获取视频信息
+        share_url = f"https://www.iesdouyin.com/share/video/{video_id}"
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+            resp = await client.get(share_url, headers={"User-Agent": MOBILE_UA})
+
+        pattern = re.compile(r"window\._ROUTER_DATA\s*=\s*(.*?)</script>", re.DOTALL)
+        m = pattern.search(resp.text)
+        if not m:
+            return await _download_with_ytdlp(link)
+
+        router_data = json.loads(m.group(1).strip())
+        loader = router_data.get("loaderData", {})
+        video_info_res = None
+        for key in ("video_(id)/page", "note_(id)/page"):
+            if key in loader:
+                video_info_res = loader[key].get("videoInfoRes")
+                break
+        if not video_info_res:
+            return await _download_with_ytdlp(link)
+
+        items = video_info_res.get("item_list", [])
+        if not items:
+            return await _download_with_ytdlp(link)
+
+        item = items[0]
+        video_data = item.get("video", {})
+        play_addr = video_data.get("play_addr", {})
+        url_list = play_addr.get("url_list", [])
+        video_url = url_list[0].replace("playwm", "play") if url_list else None
+
+        if not video_url:
+            return await _download_with_ytdlp(link)
+
+        # 下载
+        filepath = DOWNLOADS_DIR / f"{video_id}.mp4"
+        if not filepath.exists():
+            async with httpx.AsyncClient(follow_redirects=True, timeout=600) as client:
+                async with client.stream("GET", video_url, headers={"User-Agent": MOBILE_UA}) as resp:
+                    resp.raise_for_status()
+                    with open(filepath, "wb") as f:
+                        async for chunk in resp.aiter_bytes(chunk_size=256 * 1024):
+                            f.write(chunk)
+
+        title = item.get("desc", "")
+        author = item.get("author", {}).get("nickname", "")
+        duration = video_data.get("duration", 0) // 1000
+        size_mb = filepath.stat().st_size / (1024 * 1024)
+
+        return (
+            f"下载完成！\n"
+            f"标题: {title}\n"
+            f"作者: {author}\n"
+            f"时长: {duration}秒\n"
+            f"大小: {size_mb:.1f}MB\n"
+            f"文件: {filepath.resolve()}"
+        )
+
+    except Exception as e:
+        return await _download_with_ytdlp(link)
+
+
+async def _download_with_ytdlp(url: str) -> str:
+    """yt-dlp 兜底下载"""
+    import asyncio
+
+    DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
+    def _run():
+        import yt_dlp
+        ydl_opts = {
+            "outtmpl": str(DOWNLOADS_DIR / "%(id)s.%(ext)s"),
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "format": "best[ext=mp4]/best",
+            "http_headers": {"User-Agent": MOBILE_UA},
+        }
+        # 尝试多种浏览器 cookie
+        for browser in [None, "edge", "chrome", "firefox"]:
+            opts = dict(ydl_opts)
+            if browser:
+                opts["cookiesfrombrowser"] = (browser,)
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    filepath = Path(ydl.prepare_filename(info))
+                    return info, filepath
+            except Exception:
+                continue
+        raise ValueError("所有下载方式均失败")
+
+    try:
+        info, filepath = await asyncio.to_thread(_run)
+    except Exception as e:
+        return f"下载失败: {e}"
+
+    if not filepath.exists():
+        return "下载失败：未找到输出文件"
+
+    title = info.get("title", filepath.stem)
+    author = info.get("uploader", "")
+    duration = int(info.get("duration", 0))
+    size_mb = filepath.stat().st_size / (1024 * 1024)
+
+    return (
+        f"下载完成！\n"
+        f"标题: {title}\n"
+        f"作者: {author}\n"
+        f"时长: {duration}秒\n"
+        f"大小: {size_mb:.1f}MB\n"
+        f"文件: {filepath.resolve()}"
+    )
+
+
+# ──────────────────────── 启动 ────────────────────────
+
+if __name__ == "__main__":
+    if not CLOUD_BASE_URL:
+        print("错误: 请设置环境变量 CLOUD_BASE_URL")
+        exit(1)
+    mcp.run(transport="stdio")
