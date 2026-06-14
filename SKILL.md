@@ -34,10 +34,11 @@ login(username, password)
 | `login(username, password)` | 登录云端 |
 | `whoami()` | 查看登录状态和余额 |
 | `list_models(service?)` | 查询可用模型+参数（积分/时长/尺寸）。service 可选：video/image/chat/analysis |
-| `video_create(prompt, model, seconds?, size?, reference_image_url?)` | 创建视频 |
-| `video_status(video_id)` | 查询视频生成进度 |
+| `video_create(prompt, model, seconds?, size?, reference_image_url?, reference_image_path?)` | 创建视频（支持本地图生视频） |
+| `video_status(video_id)` | 查询视频生成进度（自动报告结果，触发积分返还） |
 | `video_download(video_id)` | 获取视频下载链接 |
-| `image_generate(prompt, model?, size?, n?, reference_image_url?)` | 生成图片，自动保存到本地 |
+| `image_generate(prompt, model?, size?, n?, reference_image_url?, reference_image_path?)` | 生成图片（支持本地图参考） |
+| `image_edit(image_path, prompt, model?, size?, n?)` | 编辑/修改本地图片（图生图） |
 | `video_analyze(video_url, prompt?)` | 分析视频内容 |
 | `chat(message, model?)` | AI 对话（文案/仿写/润色） |
 | `check_balance()` | 查询积分余额 |

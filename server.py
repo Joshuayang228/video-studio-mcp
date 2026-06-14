@@ -169,6 +169,7 @@ async def video_create(
     seconds: Optional[int] = None,
     size: Optional[str] = None,
     reference_image_url: Optional[str] = None,
+    reference_image_path: Optional[str] = None,
 ) -> str:
     """创建 AI 视频。返回 video_id 用于后续查询状态和下载。
 
@@ -178,6 +179,7 @@ async def video_create(
     - seconds: 视频时长秒数（sora2 支持 5/10/15/20）
     - size: 视频尺寸（如 "1920x1080" 横屏, "1080x1920" 竖屏, "1024x1024" 方形）
     - reference_image_url: 参考图片 URL（图生视频时使用）
+    - reference_image_path: 本地参考图片路径（如 "C:/Users/xxx/photo.png"，会自动转为 data URI）
     """
     if not _load_token():
         return "未登录，请先使用 login(username, password) 登录。"
@@ -187,8 +189,15 @@ async def video_create(
         body["seconds"] = seconds
     if size:
         body["size"] = size
-    if reference_image_url:
-        body["reference_image_url"] = reference_image_url
+
+    ref = reference_image_url
+    if not ref and reference_image_path:
+        try:
+            ref = _image_to_data_uri(reference_image_path)
+        except FileNotFoundError as e:
+            return str(e)
+    if ref:
+        body["reference_image_url"] = ref
 
     result = await _post("/api/v1/videos", body)
     if result.get("error"):
@@ -274,6 +283,28 @@ async def video_download(video_id: str) -> str:
 # ──────────────────────── 图片生成 ────────────────────────
 
 
+def _image_to_data_uri(image_path: str) -> str:
+    """读取本地图片文件，转为 data URI 格式"""
+    import base64 as b64mod
+    import mimetypes
+    p = Path(image_path)
+    if not p.exists():
+        raise FileNotFoundError(f"图片文件不存在: {image_path}")
+    mime = mimetypes.guess_type(str(p))[0] or "image/png"
+    data = p.read_bytes()
+    b64 = b64mod.b64encode(data).decode()
+    return f"data:{mime};base64,{b64}"
+
+
+def _image_to_base64(image_path: str) -> str:
+    """读取本地图片文件，返回纯 base64 字符串"""
+    import base64 as b64mod
+    p = Path(image_path)
+    if not p.exists():
+        raise FileNotFoundError(f"图片文件不存在: {image_path}")
+    return b64mod.b64encode(p.read_bytes()).decode()
+
+
 @mcp.tool()
 async def image_generate(
     prompt: str,
@@ -281,22 +312,31 @@ async def image_generate(
     size: str = "1024x1024",
     n: int = 1,
     reference_image_url: Optional[str] = None,
+    reference_image_path: Optional[str] = None,
 ) -> str:
     """生成 AI 图片。
 
     参数：
     - prompt: 图片描述
     - model: 模型名称（默认 gpt-image-2，用 list_models 查看可用图片模型）
-    - size: 图片尺寸（如 "1024x1024", "1792x1024", "1024x1792"）
+    - size: 图片尺寸（gpt-image-2 支持任意 16 倍数分辨率，如 "1024x1024", "1920x1080"）
     - n: 生成数量（1-4）
     - reference_image_url: 参考图片 URL（图生图 / 风格参考时使用）
+    - reference_image_path: 本地参考图片路径（如 "C:/Users/xxx/photo.png"，会自动转为 base64）
     """
     if not _load_token():
         return "未登录，请先使用 login(username, password) 登录。"
 
     body = {"prompt": prompt, "size": size, "n": n, "response_format": "url", "model": model}
-    if reference_image_url:
-        body["reference_images"] = [reference_image_url]
+
+    ref = reference_image_url
+    if not ref and reference_image_path:
+        try:
+            ref = _image_to_data_uri(reference_image_path)
+        except FileNotFoundError as e:
+            return str(e)
+    if ref:
+        body["reference_images"] = [ref]
 
     result = await _post_sse("/api/v1/images/generations", body)
     if result.get("error"):
@@ -338,6 +378,73 @@ async def image_generate(
             outputs.append(f"  {i+1}. [无法解析的图片数据]")
 
     return f"生成完成！共 {len(data)} 张图片:\n" + "\n".join(outputs)
+
+
+@mcp.tool()
+async def image_edit(
+    image_path: str,
+    prompt: str,
+    model: str = "gpt-image-2",
+    size: str = "1024x1024",
+    n: int = 1,
+) -> str:
+    """编辑/修改本地图片（图生图）。基于已有图片进行修改、变体、风格转换等。
+
+    参数：
+    - image_path: 本地图片文件路径（如 "C:/Users/xxx/photo.png"）
+    - prompt: 编辑指令（如 "把背景换成海边"、"转为水彩风格"）
+    - model: 模型名称（默认 gpt-image-2）
+    - size: 输出尺寸（gpt-image-2 支持任意 16 倍数分辨率）
+    - n: 生成数量（1-4）
+    """
+    if not _load_token():
+        return "未登录，请先使用 login(username, password) 登录。"
+
+    try:
+        b64 = _image_to_base64(image_path)
+    except FileNotFoundError as e:
+        return str(e)
+
+    body = {
+        "prompt": prompt,
+        "model": model,
+        "size": size,
+        "n": n,
+        "response_format": "b64_json",
+        "image": [b64],
+    }
+
+    result = await _post_sse("/api/v1/images/edits", body)
+    if result.get("error"):
+        return f"编辑失败: {result.get('detail', '未知错误')}"
+
+    data = result.get("data", [])
+    if not data:
+        return f"编辑失败: 未返回图片数据。原始响应: {json.dumps(result, ensure_ascii=False)[:300]}"
+
+    import base64 as b64mod
+    from datetime import datetime
+    output_dir = Path(__file__).parent / "output"
+    output_dir.mkdir(exist_ok=True)
+
+    outputs = []
+    for i, item in enumerate(data):
+        b64_data = item.get("b64_json", "")
+        url = item.get("url", "")
+        if url and url.startswith("data:") and ";base64," in url:
+            b64_data = url.split(";base64,", 1)[1]
+        if b64_data:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            filename = f"edit_{timestamp}_{i+1}.png"
+            filepath = output_dir / filename
+            filepath.write_bytes(b64mod.b64decode(b64_data))
+            outputs.append(f"  {i+1}. 已保存到: {filepath.resolve()}")
+        elif url:
+            outputs.append(f"  {i+1}. {url}")
+        else:
+            outputs.append(f"  {i+1}. [无法解析]")
+
+    return f"编辑完成！共 {len(data)} 张图片:\n" + "\n".join(outputs)
 
 
 # ──────────────────────── 视频分析 ────────────────────────
