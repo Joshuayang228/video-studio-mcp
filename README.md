@@ -13,6 +13,18 @@
 
 ## 快速开始
 
+**一句话安装** — 复制下面这句话给你的 AI Agent（Cursor / Claude Code / Windsurf）：
+
+```
+帮我安装 Video Studio MCP：https://raw.githubusercontent.com/Joshuayang228/video-studio-mcp/master/docs/install.md
+```
+
+Agent 会自动完成：下载代码、安装依赖、配置 MCP、注册 Skill。装完后提供账号密码即可开始使用。
+
+---
+
+### 手动安装
+
 ### 1. 安装依赖
 
 ```bash
