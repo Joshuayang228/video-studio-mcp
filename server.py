@@ -163,6 +163,60 @@ async def _get(path: str) -> dict:
     return {"error": True, "status_code": 401, "detail": "access token expired; please login again"}
 
 
+async def _lookup_credit_cost(service: str, model: str = "") -> int | None:
+    """读取云端当前计费规则；失败时返回 None，不阻断实际调用。"""
+    result = await _get("/api/credits/costs")
+    if not isinstance(result, dict) or result.get("error"):
+        return None
+    rules = result.get("list") or []
+    # 模型级规则优先，随后回退到 service 默认规则。
+    for rule in rules:
+        if rule.get("service") == service and model and rule.get("model") == model:
+            return rule.get("cost")
+    for rule in rules:
+        if rule.get("service") == service and rule.get("model") is None:
+            return rule.get("cost")
+    value = result.get(service)
+    return value if isinstance(value, int) else None
+
+
+async def _credit_receipt(
+    service: str,
+    model: str = "",
+    *,
+    credits_cost: int | None = None,
+    credits_remaining: int | None = None,
+    refunded: int = 0,
+    outcome: str = "success",
+) -> str:
+    """生成 MCP 面向用户的计费回执。余额是调用完成后的云端快照。"""
+    if credits_cost is None:
+        credits_cost = await _lookup_credit_cost(service, model)
+    if credits_remaining is None:
+        balance_result = await _get("/api/credits/balance")
+        if isinstance(balance_result, dict) and not balance_result.get("error"):
+            credits_remaining = balance_result.get("credits_balance")
+
+    parts = ["计费回执"]
+    if credits_cost is not None:
+        parts.append(f"规则费用={credits_cost}积分")
+    if outcome == "refunded" or refunded:
+        parts.append(f"本次已退款={refunded or credits_cost or 0}积分")
+    elif outcome == "failed":
+        parts.append("调用未成功，云端应未扣费或已按失败路径退款")
+    elif outcome == "unknown":
+        parts.append("账务状态暂时无法确认，请查询积分流水")
+    elif outcome == "pending":
+        parts.append("本次已预扣，视频完成后由云端结算")
+    elif outcome == "success":
+        parts.append("本次调用已由云端结算")
+    if credits_remaining is not None:
+        parts.append(f"当前余额={credits_remaining}积分")
+    else:
+        parts.append("当前余额查询失败，请稍后调用 check_balance()")
+    return "；".join(parts) + "。"
+
+
 # ──────────────────────── 认证 ────────────────────────
 
 
@@ -256,27 +310,33 @@ async def video_create(
 
     result = await _post("/api/v1/videos", body)
     if result.get("error"):
-        return f"创建失败: {result.get('detail', '未知错误')}"
+        receipt = await _credit_receipt("video", model, outcome="failed")
+        return f"创建失败: {result.get('detail', '未知错误')}\n{receipt}"
 
     video_id = result.get("id") or result.get("video_id", "")
-    return f"视频创建成功！video_id={video_id}，使用 video_status('{video_id}') 查询进度。"
+    receipt = await _credit_receipt("video", model, outcome="pending")
+    return (
+        f"视频创建成功！video_id={video_id}，使用 video_status('{video_id}') 查询进度。\n"
+        f"{receipt}"
+    )
 
 
 _reported_videos: set = set()
 
 
-async def _report_video_result(video_id: str, success: bool, error_message: str | None = None):
+async def _report_video_result(video_id: str, success: bool, error_message: str | None = None) -> dict:
     """向云端报告视频结果（成功/失败），失败时触发积分返还。每个 video_id 只报一次。"""
     if video_id in _reported_videos:
-        return
+        return {}
     _reported_videos.add(video_id)
     try:
         body = {"video_id": video_id, "success": success}
         if error_message:
             body["error_message"] = error_message
-        await _post("/api/v1/videos/report", body)
+        result = await _post("/api/v1/videos/report", body)
+        return result if isinstance(result, dict) else {}
     except Exception:
-        pass
+        return {}
 
 
 @mcp.tool()
@@ -298,14 +358,26 @@ async def video_status(video_id: str) -> str:
         info += f"，进度: {progress}"
     if status in ("completed", "succeeded"):
         info += "\n视频已完成！使用 video_download 获取下载链接。"
-        # 报告成功
-        await _report_video_result(video_id, success=True)
+        # 报告成功并结算预扣积分。
+        report = await _report_video_result(video_id, success=True)
+        info += "\n" + await _credit_receipt(
+            "video", result.get("model", ""),
+            credits_remaining=report.get("credits_remaining"),
+            outcome="success" if not report.get("error") else "unknown",
+        )
     elif status == "failed":
         fail_reason = result.get("fail_reason") or result.get("error") or result.get("message", "未知")
         info += f"\n失败原因: {fail_reason}"
-        # 报告失败 → 云端会返还积分
-        await _report_video_result(video_id, success=False, error_message=str(fail_reason)[:200])
-        info += "\n（已自动报告失败，积分将返还）"
+        # 报告失败 → 云端会返还积分。
+        report = await _report_video_result(video_id, success=False, error_message=str(fail_reason)[:200])
+        info += "\n（已自动报告失败，云端将按票据处理积分）"
+        report_outcome = "refunded" if not report.get("error") else "unknown"
+        info += "\n" + await _credit_receipt(
+            "video", result.get("model", ""),
+            credits_remaining=report.get("credits_remaining"),
+            refunded=report.get("credits_refunded", 0),
+            outcome=report_outcome,
+        )
     return info
 
 
@@ -425,11 +497,16 @@ async def image_generate(
 
     result = await _post_sse("/api/v1/images/generations", body)
     if result.get("error"):
-        return f"生成失败: {result.get('detail', '未知错误')}"
+        receipt = await _credit_receipt("image", model, outcome="failed")
+        return f"生成失败: {result.get('detail', '未知错误')}\n{receipt}"
 
     data = result.get("data", [])
     if not data:
-        return f"未返回图片数据，原始响应: {json.dumps(result, ensure_ascii=False)[:300]}"
+        receipt = await _credit_receipt("image", model, outcome="failed")
+        return (
+            f"未返回图片数据，原始响应: {json.dumps(result, ensure_ascii=False)[:300]}\n"
+            f"{receipt}"
+        )
 
     import base64 as b64mod
     from datetime import datetime
@@ -462,7 +539,8 @@ async def image_generate(
         else:
             outputs.append(f"  {i+1}. [无法解析的图片数据]")
 
-    return f"生成完成！共 {len(data)} 张图片:\n" + "\n".join(outputs)
+    receipt = await _credit_receipt("image", model, outcome="success")
+    return f"生成完成！共 {len(data)} 张图片:\n" + "\n".join(outputs) + "\n" + receipt
 
 
 @mcp.tool()
@@ -501,11 +579,16 @@ async def image_edit(
 
     result = await _post_sse("/api/v1/images/edits", body)
     if result.get("error"):
-        return f"编辑失败: {result.get('detail', '未知错误')}"
+        receipt = await _credit_receipt("image", model, outcome="failed")
+        return f"编辑失败: {result.get('detail', '未知错误')}\n{receipt}"
 
     data = result.get("data", [])
     if not data:
-        return f"编辑失败: 未返回图片数据。原始响应: {json.dumps(result, ensure_ascii=False)[:300]}"
+        receipt = await _credit_receipt("image", model, outcome="failed")
+        return (
+            f"编辑失败: 未返回图片数据。原始响应: {json.dumps(result, ensure_ascii=False)[:300]}\n"
+            f"{receipt}"
+        )
 
     import base64 as b64mod
     from datetime import datetime
@@ -529,7 +612,8 @@ async def image_edit(
         else:
             outputs.append(f"  {i+1}. [无法解析]")
 
-    return f"编辑完成！共 {len(data)} 张图片:\n" + "\n".join(outputs)
+    receipt = await _credit_receipt("image", model, outcome="success")
+    return f"编辑完成！共 {len(data)} 张图片:\n" + "\n".join(outputs) + "\n" + receipt
 
 
 # ──────────────────────── 视频分析 ────────────────────────
@@ -573,11 +657,17 @@ async def video_analyze(video_url: str, prompt: str = "") -> str:
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
         resp = await client.post(url, json=body)
 
-    # 报告结果给云端
-    await _post("/api/dispatch/report", {"ticket": ticket, "success": resp.status_code < 400})
-
+    # 报告结果给云端；该接口返回最终退款/余额信息。
+    report = await _post("/api/dispatch/report", {"ticket": ticket, "success": resp.status_code < 400})
+    final_balance = report.get("credits_remaining", dispatch_result.get("credits_remaining"))
     if resp.status_code >= 400:
-        return f"分析失败 (HTTP {resp.status_code}): {resp.text[:300]}"
+        receipt = await _credit_receipt(
+            "analysis", model, credits_cost=dispatch_result.get("credits_cost"),
+            credits_remaining=final_balance,
+            refunded=report.get("credits_refunded", 0),
+            outcome="refunded" if not report.get("error") else "unknown",
+        )
+        return f"分析失败 (HTTP {resp.status_code}): {resp.text[:300]}\n{receipt}"
 
     result = resp.json()
     candidates = result.get("candidates", [])
@@ -587,9 +677,14 @@ async def video_analyze(video_url: str, prompt: str = "") -> str:
         for part in parts:
             if "text" in part:
                 texts.append(part["text"])
+    receipt = await _credit_receipt(
+        "analysis", model, credits_cost=dispatch_result.get("credits_cost"),
+        credits_remaining=final_balance,
+        outcome="success" if not report.get("error") else "unknown",
+    )
     if texts:
-        return "\n".join(texts)
-    return f"未提取到文本，原始响应: {json.dumps(result, ensure_ascii=False)[:500]}"
+        return "\n".join(texts) + "\n" + receipt
+    return f"未提取到文本，原始响应: {json.dumps(result, ensure_ascii=False)[:500]}\n{receipt}"
 
 
 # ──────────────────────── 对话 ────────────────────────
@@ -612,13 +707,15 @@ async def chat(message: str, model: str = "") -> str:
 
     result = await _post("/api/v1/chat/completions", body)
     if result.get("error"):
-        return f"对话失败: {result.get('detail', '未知错误')}"
+        receipt = await _credit_receipt("chat", model, outcome="failed")
+        return f"对话失败: {result.get('detail', '未知错误')}\n{receipt}"
 
+    receipt = await _credit_receipt("chat", model, outcome="success")
     # OpenAI chat completions 格式
     choices = result.get("choices", [])
     if choices:
-        return choices[0].get("message", {}).get("content", "")
-    return result.get("reply", json.dumps(result, ensure_ascii=False)[:500])
+        return choices[0].get("message", {}).get("content", "") + "\n" + receipt
+    return result.get("reply", json.dumps(result, ensure_ascii=False)[:500]) + "\n" + receipt
 
 
 # ──────────────────────── 辅助工具 ────────────────────────

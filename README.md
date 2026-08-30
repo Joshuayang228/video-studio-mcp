@@ -10,6 +10,7 @@ Video Studio MCP lets AI agents call the cloud AI creation service and local con
 - Copywriting/chat helper.
 - Douyin/Xiaohongshu download helpers.
 - Balance and generation status checks.
+- **Billing receipts after billed calls**: generation tools read the cloud balance endpoint and report the current balance and settlement/refund state.
 
 ## Quick Start
 
@@ -40,20 +41,43 @@ Login to video-studio with username xxx and password xxx.
 
 ## Tools
 
-| Tool | Purpose | Costs credits |
-| --- | --- | --- |
-| `login` | Log in to the cloud service | No |
-| `whoami` | Show login and balance status | No |
-| `list_models` | List available models and supported params | No |
-| `check_balance` | Check remaining credits | No |
-| `video_create` | Create an AI video | Yes |
-| `video_status` | Poll video generation progress | No |
-| `video_download` | Get video download URL | No |
-| `image_generate` | Generate an AI image, with up to 9 reference images | Yes |
-| `image_edit` | Edit a local image | Yes |
-| `video_analyze` | Analyze video content | Yes |
-| `chat` | Chat/copywriting helper | Yes |
-| `download_video` | Download Douyin/Xiaohongshu content locally | No |
+| Tool | Purpose | Costs credits | Billing receipt |
+| --- | --- | --- | --- |
+| `login` | Log in to the cloud service | No | No |
+| `whoami` | Show login and balance status | No | No |
+| `list_models` | List available models and supported params | No | No |
+| `check_balance` | Check remaining credits | No | No |
+| `video_create` | Create an AI video | Yes (pre-charge) | Yes; pending settlement |
+| `video_status` | Poll video generation progress | No | On terminal settlement/refund |
+| `video_download` | Get video download URL | No | No |
+| `image_generate` | Generate an AI image, with up to 9 reference images | Yes | Yes |
+| `image_edit` | Edit a local image | Yes | Yes |
+| `video_analyze` | Analyze video content | Yes (dispatch ticket) | Yes |
+| `chat` | Chat/copywriting helper | Yes | Yes |
+| `download_video` | Download Douyin/Xiaohongshu content locally | No | No |
+
+Every billed tool uses the cloud billing system; MCP never deducts credits locally. For proxy calls, the cloud creates a recoverable reservation, settles it on clear success, and refunds clear terminal failures. For videos, creation is initially a pre-charge and `video_status` reports the final outcome.
+
+## Billing interfaces
+
+The cloud endpoints used by MCP are:
+
+- `GET /api/credits/balance`: current balance, `{ "credits_balance": 80 }`.
+- `GET /api/credits/costs`: default and model-level pricing rules.
+- `GET /api/credits/history`: auditable credit ledger.
+- `POST /api/dispatch/request` and `POST /api/dispatch/report`: reservation and settlement for direct-dispatch services such as video analysis.
+
+Generation tools append a `计费回执` section to their normal result. It includes the cloud pricing rule when available, whether the request was settled, pending, or refunded, and a post-call balance snapshot. The balance is a concurrent snapshot; use `/api/credits/history` for exact attribution when multiple calls run at once.
+
+Example:
+
+```text
+生成完成！共 1 张图片:
+  1. https://cdn.example/image.png
+计费回执；规则费用=20积分；本次调用已由云端结算；当前余额=80积分。
+```
+
+For the complete lifecycle and troubleshooting guidance, see [`docs/billing.md`](docs/billing.md) in this repository and [`docs/mcp-and-billing.md`](../docs/mcp-and-billing.md) in the main repository.
 
 ## Generation Contract
 
@@ -75,6 +99,20 @@ mcp-server/
   .env.example
   output/
   downloads/
+```
+
+## Testing
+
+Run the offline contract test; it does not call the cloud and does not consume credits:
+
+```bash
+python test_contract.py
+```
+
+Live integration tests consume credits. Use a dedicated test account and set credentials via environment variables; do not commit passwords:
+
+```bash
+MCP_TEST_USERNAME='test-user' MCP_TEST_PASSWORD='***' python test_all.py
 ```
 
 ## License

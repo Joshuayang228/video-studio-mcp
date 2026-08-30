@@ -14,6 +14,25 @@ Use the `video-studio` MCP server to call the cloud AI creation service and loca
 3. Confirm choices before spending credits.
 4. Check balance before generation with `check_balance()`.
 5. Poll video jobs calmly and report progress.
+6. After a billed tool returns, show the `计费回执` to the user. It reports the cloud settlement/refund state and a current balance snapshot.
+7. Do not claim an exact per-request balance when multiple calls are concurrent; use the cloud credit history for reconciliation.
+
+## Billing behavior
+
+MCP does not deduct credits locally. The cloud API does it atomically:
+
+- proxy generation calls reserve credits before trying routes;
+- clear success settles the reservation;
+- clear terminal failure refunds the reservation;
+- uncertain upstream outcomes are not auto-refunded and require reconciliation;
+- video creation is initially pre-charged and is settled or refunded when `video_status` reaches a terminal state;
+- `video_analyze` uses `/api/dispatch/request` and `/api/dispatch/report`.
+
+MCP reads:
+
+- `GET /api/credits/costs` for the applicable pricing rule;
+- `GET /api/credits/balance` for the post-call balance receipt;
+- `GET /api/credits/history` only when exact ledger reconciliation is needed.
 
 ## API Style
 
@@ -31,59 +50,20 @@ MCP convenience arguments such as `reference_image_url` and `reference_image_pat
 | --- | --- |
 | `login(username, password)` | Log in to the cloud service |
 | `whoami()` | Show account and balance status |
-| `list_models(service?)` | List models and supported params; `service` can be `video`, `image`, `chat`, or `analysis` |
+| `list_models(service?)` | List available models and supported params; `service` can be `video`, `image`, `chat`, or `analysis` |
 | `check_balance()` | Check remaining credits |
-| `video_create(prompt, model, seconds?, size?, reference_image_url?, reference_image_path?)` | Create a video; reference arguments map to `input_reference` |
-| `video_status(video_id)` | Poll video generation status |
+| `video_create(prompt, model, seconds?, size?, reference_image_url?, reference_image_path?)` | Create a video; reference arguments map to `input_reference`; response includes a pending billing receipt |
+| `video_status(video_id)` | Poll video status and settle/report the video ticket at terminal state |
 | `video_download(video_id)` | Get the generated video download URL |
-| `image_generate(prompt, model?, size?, n?, reference_image_url?, reference_image_path?, reference_image_urls?, reference_image_paths?)` | Generate an image with up to 9 references; arguments map to `images` |
-| `image_edit(image_path, prompt, model?, size?, n?)` | Edit a local image |
-| `video_analyze(video_url, prompt?)` | Analyze video content |
-| `chat(message, model?)` | Chat/copywriting helper |
-| `download_video(url)` | Download Douyin/Xiaohongshu content locally |
+| `image_generate(prompt, model?, size?, n?, reference_image_url?, reference_image_path?, reference_image_urls?, reference_image_paths?)` | Generate an image with up to 9 references; arguments map to `images` and response includes a billing receipt |
+| `image_edit(image_path, prompt, model?, size?, n?)` | Edit a local image; response includes a billing receipt |
+| `video_analyze(video_url, prompt?)` | Analyze a video through dispatch request/report; response includes a billing receipt |
+| `chat(message, model?)` | Chat/copywriting helper; response includes a billing receipt |
+| `download_video(url)` | Download a Douyin/Xiaohongshu video locally |
 
-## Video Workflow
+## Safety and privacy
 
-```text
-1. list_models(service="video")
-2. Present available models, sizes, durations, and costs.
-3. Confirm model, duration, size, and whether image input is needed.
-4. check_balance()
-5. video_create(prompt=..., model=..., seconds=..., size=...)
-6. Poll with video_status(video_id) every 15-20 seconds.
-7. When complete, call video_download(video_id).
-```
-
-## Image Workflow
-
-```text
-1. list_models(service="image")
-2. Present available models, sizes, and costs.
-3. Confirm prompt, model, size, image count, and up to 9 reference images when needed.
-4. check_balance()
-5. image_generate(prompt=..., model=..., size=..., n=...)
-6. Return saved local files or URLs.
-```
-
-## Download Workflow
-
-Use `download_video(url)` for Douyin/Xiaohongshu links. Downloaded files are saved under `mcp-server/downloads/`.
-
-If `yt-dlp` is missing, install it with:
-
-```bash
-pip install yt-dlp
-```
-
-## Polling And Failure Handling
-
-- Poll video jobs every 15-20 seconds.
-- Avoid excessive polling.
-- If a job runs longer than 5 minutes, tell the user it may need more time.
-- If a job fails, report the failure reason and suggest trying another model.
-- If the token expires, ask the user to log in again.
-- If balance is insufficient, ask the user to recharge.
-
-## Output
-
-Generated images are saved under `mcp-server/output/` when the server receives binary/base64 image data. If the upstream returns a URL, return that URL.
+- Never expose access tokens, refresh tokens, API keys, or passwords.
+- Never access or modify the cloud SQLite database from MCP.
+- Never upload `cloud/data` or `.env` during deployment.
+- A live integration test spends credits; ask for explicit confirmation before running it.

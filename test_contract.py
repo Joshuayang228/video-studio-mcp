@@ -16,6 +16,7 @@ async def main():
     original_token = server._load_token
     original_post = server._post
     original_sse = server._post_sse
+    original_get = server._get
     server._load_token = lambda: "offline-test-token"
     calls = []
 
@@ -27,28 +28,39 @@ async def main():
         calls.append((path, body))
         return {"data": [{"url": "https://cdn.example/image.png"}]}
 
+    async def fake_get(path):
+        if path == "/api/credits/costs":
+            return {"list": [{"service": "image", "model": "gpt-image-2", "cost": 20}], "image": 20}
+        if path == "/api/credits/balance":
+            return {"credits_balance": 80}
+        return {}
+
     server._post = fake_post
     server._post_sse = fake_sse
+    server._get = fake_get
     try:
-        await server.video_create(
+        video_result = await server.video_create(
             "test prompt",
             model="veo3.1",
             seconds=8,
             size="1080x1920",
             reference_image_url="https://example.com/ref.png",
         )
+        assert "计费回执" in video_result
         path, body = calls.pop()
         assert path == "/api/v1/videos"
         assert body["input_reference"] == {"image_url": "https://example.com/ref.png"}
         assert "reference_image_url" not in body
         assert "reference_images" not in body
 
-        await server.image_generate(
+        image_result = await server.image_generate(
             "test prompt",
             model="gpt-image-2",
             reference_image_url="https://example.com/ref.png",
             reference_image_urls=[f"https://example.com/ref-{i}.png" for i in range(2, 10)],
         )
+        assert "计费回执" in image_result
+        assert "当前余额=80积分" in image_result
         path, body = calls.pop()
         assert path == "/api/v1/images/generations"
         assert body["images"] == ["https://example.com/ref.png"] + [
@@ -68,6 +80,7 @@ async def main():
         server._load_token = original_token
         server._post = original_post
         server._post_sse = original_sse
+        server._get = original_get
 
 
 if __name__ == "__main__":
