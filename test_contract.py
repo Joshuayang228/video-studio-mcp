@@ -1,0 +1,74 @@
+"""Offline contract tests for the Video Studio MCP adapter.
+
+These tests do not call the cloud service or consume credits. They verify that
+MCP convenience arguments are translated to the current public API fields.
+"""
+import asyncio
+import os
+import sys
+
+os.environ.setdefault("CLOUD_BASE_URL", "http://127.0.0.1:9")
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).parent))
+import server  # noqa: E402
+
+
+async def main():
+    original_token = server._load_token
+    original_post = server._post
+    original_sse = server._post_sse
+    server._load_token = lambda: "offline-test-token"
+    calls = []
+
+    async def fake_post(path, body):
+        calls.append((path, body))
+        return {"id": "video-test-id", "status": "queued"}
+
+    async def fake_sse(path, body):
+        calls.append((path, body))
+        return {"data": [{"url": "https://cdn.example/image.png"}]}
+
+    server._post = fake_post
+    server._post_sse = fake_sse
+    try:
+        await server.video_create(
+            "test prompt",
+            model="veo3.1",
+            seconds=8,
+            size="1080x1920",
+            reference_image_url="https://example.com/ref.png",
+        )
+        path, body = calls.pop()
+        assert path == "/api/v1/videos"
+        assert body["input_reference"] == {"image_url": "https://example.com/ref.png"}
+        assert "reference_image_url" not in body
+        assert "reference_images" not in body
+
+        await server.image_generate(
+            "test prompt",
+            model="gpt-image-2",
+            reference_image_url="https://example.com/ref.png",
+            reference_image_urls=[f"https://example.com/ref-{i}.png" for i in range(2, 10)],
+        )
+        path, body = calls.pop()
+        assert path == "/api/v1/images/generations"
+        assert body["images"] == ["https://example.com/ref.png"] + [
+            f"https://example.com/ref-{i}.png" for i in range(2, 10)
+        ]
+        assert len(body["images"]) == 9
+        assert "reference_images" not in body
+
+        too_many = await server.image_generate(
+            "test prompt",
+            reference_image_urls=[f"https://example.com/{i}.png" for i in range(10)],
+        )
+        assert "最多支持 9 张参考图" in too_many
+        assert not calls
+        print("contract_mapping: PASS")
+    finally:
+        server._load_token = original_token
+        server._post = original_post
+        server._post_sse = original_sse
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

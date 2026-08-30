@@ -17,8 +17,13 @@ async def test():
     results = {}
 
     # 1. Login
-    print('\n[1/8] login(joshua, 123456)')
-    r = await login('joshua', '123456')
+    username = os.environ.get('MCP_TEST_USERNAME')
+    password = os.environ.get('MCP_TEST_PASSWORD')
+    if not username or not password:
+        print('Set MCP_TEST_USERNAME and MCP_TEST_PASSWORD before running live integration tests.')
+        return
+    print('\n[1/8] login(<configured user>, <configured password>)')
+    r = await login(username, password)
     print(f'  => {r}')
     results['login'] = 'PASS' if '成功' in r or 'token' in r.lower() else 'FAIL'
 

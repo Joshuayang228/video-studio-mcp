@@ -17,19 +17,31 @@ mcp = FastMCP("video-studio")
 
 CLOUD_BASE_URL = os.environ.get("CLOUD_BASE_URL", "http://1.12.224.119:8003").rstrip("/")
 REQUEST_TIMEOUT = 600.0
+MAX_REFERENCE_IMAGES = 9
 ENV_FILE = Path(__file__).parent / ".env"
 
 
-def _load_token() -> str:
-    """从 .env 文件或环境变量加载 token"""
-    if os.environ.get("CLOUD_API_KEY"):
-        return os.environ["CLOUD_API_KEY"]
+def _load_env_value(name: str) -> str:
+    """Load one MCP setting from the process environment or local .env file."""
+    value = os.environ.get(name)
+    if value:
+        return value
     if ENV_FILE.exists():
         for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
             line = line.strip()
-            if line.startswith("CLOUD_API_KEY="):
+            if line.startswith(f"{name}="):
                 return line.split("=", 1)[1].strip().strip('"').strip("'")
     return ""
+
+
+def _load_token() -> str:
+    """从 .env 文件或环境变量加载 access token。"""
+    return _load_env_value("CLOUD_API_KEY")
+
+
+def _load_refresh_token() -> str:
+    """从 .env 文件或环境变量加载 refresh token。"""
+    return _load_env_value("CLOUD_REFRESH_TOKEN")
 
 
 def _save_token(access_token: str, refresh_token: str = ""):
@@ -58,6 +70,31 @@ def _save_token(access_token: str, refresh_token: str = ""):
     ENV_FILE.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
 
 
+async def _refresh_access_token() -> bool:
+    """Refresh an expired access token once, without recursing through _post/_get."""
+    refresh_token = _load_refresh_token()
+    if not refresh_token:
+        return False
+    url = f"{CLOUD_BASE_URL}/api/auth/refresh"
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.post(
+                url,
+                json={"refresh_token": refresh_token},
+                headers={"Content-Type": "application/json"},
+            )
+        if resp.status_code >= 400:
+            return False
+        data = resp.json()
+        access_token = data.get("access_token", "")
+        if not access_token:
+            return False
+        _save_token(access_token, data.get("refresh_token", refresh_token))
+        return True
+    except (httpx.HTTPError, ValueError, TypeError):
+        return False
+
+
 def _headers() -> dict:
     token = _load_token()
     return {
@@ -67,23 +104,27 @@ def _headers() -> dict:
 
 
 async def _post(path: str, body: dict) -> dict:
-    """POST 请求到云端 API"""
+    """POST 请求到云端 API，并在 access token 过期时自动刷新一次。"""
     url = f"{CLOUD_BASE_URL}{path}"
-    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
-        resp = await client.post(url, json=body, headers=_headers())
+    for attempt in range(2):
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+            resp = await client.post(url, json=body, headers=_headers())
+        if resp.status_code == 401 and attempt == 0 and await _refresh_access_token():
+            continue
         if resp.status_code >= 400:
             return {"error": True, "status_code": resp.status_code, "detail": resp.text[:500]}
         return resp.json()
+    return {"error": True, "status_code": 401, "detail": "access token expired; please login again"}
 
 
-async def _post_sse(path: str, body: dict) -> dict:
-    """POST 请求到 SSE 流式接口，等待最终结果"""
+async def _post_sse_once(path: str, body: dict) -> dict:
+    """执行一次 SSE POST，不负责刷新令牌。"""
     url = f"{CLOUD_BASE_URL}{path}"
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
         async with client.stream("POST", url, json=body, headers=_headers()) as resp:
             if resp.status_code >= 400:
                 text = await resp.aread()
-                return {"error": True, "status_code": resp.status_code, "detail": text.decode()[:500]}
+                return {"error": True, "status_code": resp.status_code, "detail": text.decode("utf-8", errors="replace")[:500]}
             async for line in resp.aiter_lines():
                 if line.startswith("data: "):
                     data_str = line[6:]
@@ -100,14 +141,26 @@ async def _post_sse(path: str, body: dict) -> dict:
             return {"error": True, "detail": "SSE stream ended without result"}
 
 
+async def _post_sse(path: str, body: dict) -> dict:
+    """POST 请求到 SSE 流式接口，等待最终结果并自动刷新一次令牌。"""
+    result = await _post_sse_once(path, body)
+    if result.get("status_code") == 401 and await _refresh_access_token():
+        result = await _post_sse_once(path, body)
+    return result
+
+
 async def _get(path: str) -> dict:
-    """GET 请求到云端 API"""
+    """GET 请求到云端 API，并在 access token 过期时自动刷新一次。"""
     url = f"{CLOUD_BASE_URL}{path}"
-    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
-        resp = await client.get(url, headers=_headers())
+    for attempt in range(2):
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+            resp = await client.get(url, headers=_headers())
+        if resp.status_code == 401 and attempt == 0 and await _refresh_access_token():
+            continue
         if resp.status_code >= 400:
             return {"error": True, "status_code": resp.status_code, "detail": resp.text[:500]}
         return resp.json()
+    return {"error": True, "status_code": 401, "detail": "access token expired; please login again"}
 
 
 # ──────────────────────── 认证 ────────────────────────
@@ -197,7 +250,9 @@ async def video_create(
         except FileNotFoundError as e:
             return str(e)
     if ref:
-        body["reference_image_url"] = ref
+        # The cloud public video contract uses input_reference.
+        # reference_image_url is only the MCP convenience argument name.
+        body["input_reference"] = {"image_url": ref}
 
     result = await _post("/api/v1/videos", body)
     if result.get("error"):
@@ -305,6 +360,29 @@ def _image_to_base64(image_path: str) -> str:
     return b64mod.b64encode(p.read_bytes()).decode()
 
 
+def _collect_reference_images(
+    reference_image_url: Optional[str],
+    reference_image_path: Optional[str],
+    reference_image_urls: Optional[list[str]],
+    reference_image_paths: Optional[list[str]],
+) -> list[str]:
+    """Translate MCP convenience inputs into the cloud public ``images`` list."""
+    images: list[str] = []
+    if reference_image_url and reference_image_url.strip():
+        images.append(reference_image_url.strip())
+    if reference_image_path and reference_image_path.strip():
+        images.append(_image_to_data_uri(reference_image_path.strip()))
+    for url in reference_image_urls or []:
+        if url and url.strip():
+            images.append(url.strip())
+    for path in reference_image_paths or []:
+        if path and path.strip():
+            images.append(_image_to_data_uri(path.strip()))
+    if len(images) > MAX_REFERENCE_IMAGES:
+        raise ValueError(f"最多支持 {MAX_REFERENCE_IMAGES} 张参考图")
+    return images
+
+
 @mcp.tool()
 async def image_generate(
     prompt: str,
@@ -313,30 +391,37 @@ async def image_generate(
     n: int = 1,
     reference_image_url: Optional[str] = None,
     reference_image_path: Optional[str] = None,
+    reference_image_urls: Optional[list[str]] = None,
+    reference_image_paths: Optional[list[str]] = None,
 ) -> str:
-    """生成 AI 图片。
+    """生成 AI 图片，支持最多 9 张 URL 或本地参考图片。
 
     参数：
     - prompt: 图片描述
     - model: 模型名称（默认 gpt-image-2，用 list_models 查看可用图片模型）
-    - size: 图片尺寸（gpt-image-2 支持任意 16 倍数分辨率，如 "1024x1024", "1920x1080"）
+    - size: 图片尺寸（必须使用 list_models 返回的尺寸）
     - n: 生成数量（1-4）
-    - reference_image_url: 参考图片 URL（图生图 / 风格参考时使用）
-    - reference_image_path: 本地参考图片路径（如 "C:/Users/xxx/photo.png"，会自动转为 base64）
+    - reference_image_url / reference_image_path: 单张参考图，兼容旧调用方式
+    - reference_image_urls: 多张参考图 URL 列表
+    - reference_image_paths: 多张本地参考图路径列表，会自动转为 data URI
     """
     if not _load_token():
         return "未登录，请先使用 login(username, password) 登录。"
 
     body = {"prompt": prompt, "size": size, "n": n, "response_format": "url", "model": model}
-
-    ref = reference_image_url
-    if not ref and reference_image_path:
-        try:
-            ref = _image_to_data_uri(reference_image_path)
-        except FileNotFoundError as e:
-            return str(e)
-    if ref:
-        body["reference_images"] = [ref]
+    try:
+        images = _collect_reference_images(
+            reference_image_url,
+            reference_image_path,
+            reference_image_urls,
+            reference_image_paths,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        return str(exc)
+    if images:
+        # Image generation accepts the OpenAI-style images field;
+        # reference_images is an upstream/provider-only field.
+        body["images"] = images
 
     result = await _post_sse("/api/v1/images/generations", body)
     if result.get("error"):

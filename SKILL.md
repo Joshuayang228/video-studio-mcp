@@ -20,9 +20,10 @@ Use the `video-studio` MCP server to call the cloud AI creation service and loca
 Generation tools use OpenAI/New API style fields:
 
 - Image: `model`, `prompt`, `size`, `n`, optional reference image inputs.
-- Video: `model`, `prompt`, `size`, `seconds`, optional reference image inputs.
+- Video: `model`, `prompt`, `size`, `seconds`, and optional `input_reference`.
+- Image: `model`, `prompt`, `size`, `n`, and optional `images` for reference-image generation.
 
-Do not invent or send removed client fields such as `aspect_ratio`, `resolution`, `image_size`, `reference_image`, `reference_images`, `input_reference`, or `metadata`. Cloud will normalize OpenAI-style fields into canonical routing params.
+MCP convenience arguments such as `reference_image_url` and `reference_image_path` are converted internally to the public fields above. Do not send removed client fields such as `aspect_ratio`, `resolution`, `image_size`, `reference_image`, `reference_images`, or `metadata`.
 
 ## Tools
 
@@ -32,10 +33,10 @@ Do not invent or send removed client fields such as `aspect_ratio`, `resolution`
 | `whoami()` | Show account and balance status |
 | `list_models(service?)` | List models and supported params; `service` can be `video`, `image`, `chat`, or `analysis` |
 | `check_balance()` | Check remaining credits |
-| `video_create(prompt, model, seconds?, size?, reference_image_url?, reference_image_path?)` | Create a video |
+| `video_create(prompt, model, seconds?, size?, reference_image_url?, reference_image_path?)` | Create a video; reference arguments map to `input_reference` |
 | `video_status(video_id)` | Poll video generation status |
 | `video_download(video_id)` | Get the generated video download URL |
-| `image_generate(prompt, model?, size?, n?, reference_image_url?, reference_image_path?)` | Generate an image |
+| `image_generate(prompt, model?, size?, n?, reference_image_url?, reference_image_path?, reference_image_urls?, reference_image_paths?)` | Generate an image with up to 9 references; arguments map to `images` |
 | `image_edit(image_path, prompt, model?, size?, n?)` | Edit a local image |
 | `video_analyze(video_url, prompt?)` | Analyze video content |
 | `chat(message, model?)` | Chat/copywriting helper |
@@ -58,7 +59,7 @@ Do not invent or send removed client fields such as `aspect_ratio`, `resolution`
 ```text
 1. list_models(service="image")
 2. Present available models, sizes, and costs.
-3. Confirm prompt, model, size, and image count.
+3. Confirm prompt, model, size, image count, and up to 9 reference images when needed.
 4. check_balance()
 5. image_generate(prompt=..., model=..., size=..., n=...)
 6. Return saved local files or URLs.
