@@ -18,6 +18,7 @@ mcp = FastMCP("video-studio")
 CLOUD_BASE_URL = os.environ.get("CLOUD_BASE_URL", "http://1.12.224.119:8003").rstrip("/")
 REQUEST_TIMEOUT = 600.0
 MAX_REFERENCE_IMAGES = 9
+CLIENT_SOURCE = "mcp"
 ENV_FILE = Path(__file__).parent / ".env"
 
 
@@ -100,6 +101,8 @@ def _headers() -> dict:
     return {
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
+        # Cloud uses this for observability only; it is not an auth signal.
+        "X-Client-Source": CLIENT_SOURCE,
     }
 
 

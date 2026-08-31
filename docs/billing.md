@@ -29,3 +29,7 @@ MCP 不直接扣积分，所有账务由云端 API 处理。生成工具调用�
 ```bash
 python test_contract.py
 ```
+
+## MCP 来源标记
+
+MCP 请求会发送 `X-Client-Source: mcp`。云端调用日志将它保存为 `[client_source=mcp]`，管理后台显示“调用来源：MCP”。该字段只用于观测和统计，可以被伪造，不参与鉴权、路由或计费，也不会转发给上游。

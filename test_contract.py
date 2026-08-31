@@ -39,6 +39,7 @@ async def main():
     server._post_sse = fake_sse
     server._get = fake_get
     try:
+        assert server._headers()["X-Client-Source"] == "mcp"
         video_result = await server.video_create(
             "test prompt",
             model="veo3.1",
