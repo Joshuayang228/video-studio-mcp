@@ -7,6 +7,7 @@ AI 创作助手 MCP Server
 """
 import os
 import json
+import io
 from pathlib import Path
 from typing import Optional
 
@@ -18,6 +19,10 @@ mcp = FastMCP("video-studio")
 CLOUD_BASE_URL = os.environ.get("CLOUD_BASE_URL", "http://1.12.224.119:8003").rstrip("/")
 REQUEST_TIMEOUT = 600.0
 MAX_REFERENCE_IMAGES = 9
+# The cloud accepts up to 8 MiB per public reference image. Keep the MCP
+# output below that limit after base64 and JSON overhead are added.
+MAX_LOCAL_REFERENCE_IMAGE_BYTES = 7 * 1024 * 1024
+MAX_LOCAL_REFERENCE_IMAGE_DIMENSION = 4096
 CLIENT_SOURCE = "mcp"
 ENV_FILE = Path(__file__).parent / ".env"
 
@@ -304,7 +309,7 @@ async def video_create(
     if not ref and reference_image_path:
         try:
             ref = _image_to_data_uri(reference_image_path)
-        except FileNotFoundError as e:
+        except (FileNotFoundError, ValueError) as e:
             return str(e)
     if ref:
         # The cloud public video contract uses input_reference.
@@ -413,26 +418,172 @@ async def video_download(video_id: str) -> str:
 # ──────────────────────── 图片生成 ────────────────────────
 
 
-def _image_to_data_uri(image_path: str) -> str:
-    """读取本地图片文件，转为 data URI 格式"""
-    import base64 as b64mod
-    import mimetypes
+IMAGE_SIZE_ALIASES = {
+    "1:1": ("1024x1024", "2048x2048"),
+    "16:9": ("2048x1152", "2560x1440", "1792x1024"),
+    "9:16": ("1152x2048", "1440x2560", "1024x1792"),
+    "3:2": ("1536x1024",),
+    "2:3": ("1024x1536",),
+    "7:4": ("1792x1024",),
+    "4:7": ("1024x1792",),
+}
+KNOWN_UNSUPPORTED_SIZE_ALIASES = {"2k", "4k", "8k", "1080p", "1920p", "hd", "fullhd", "uhd"}
+
+
+def _prepare_local_image(image_path: str) -> tuple[bytes, str]:
+    """Read a local image and make a bounded, alpha-safe reference payload.
+
+    The original file is never modified. Opaque images are encoded as JPEG to
+    keep request sizes reasonable; images with transparency stay RGBA PNG so a
+    background-removal workflow does not lose its alpha channel.
+    """
     p = Path(image_path)
     if not p.exists():
         raise FileNotFoundError(f"图片文件不存在: {image_path}")
-    mime = mimetypes.guess_type(str(p))[0] or "image/png"
-    data = p.read_bytes()
+    if not p.is_file():
+        raise ValueError(f"图片路径不是文件: {image_path}")
+
+    try:
+        from PIL import Image, ImageOps
+    except ImportError as exc:
+        raw = p.read_bytes()
+        if len(raw) > MAX_LOCAL_REFERENCE_IMAGE_BYTES:
+            raise ValueError(
+                f"本地参考图过大（{len(raw) / 1024 / 1024:.1f} MiB），请安装 Pillow 后自动压缩，"
+                f"或先压缩到 7 MiB 以内"
+            ) from exc
+        import mimetypes
+        return raw, mimetypes.guess_type(str(p))[0] or "image/png"
+
+    try:
+        with Image.open(p) as opened:
+            image = ImageOps.exif_transpose(opened)
+            has_alpha = "A" in image.getbands() or "transparency" in image.info
+            if has_alpha:
+                image = image.convert("RGBA")
+                output_format, mime = "PNG", "image/png"
+            else:
+                image = image.convert("RGB")
+                output_format, mime = "JPEG", "image/jpeg"
+
+            if max(image.size) > MAX_LOCAL_REFERENCE_IMAGE_DIMENSION:
+                scale = MAX_LOCAL_REFERENCE_IMAGE_DIMENSION / max(image.size)
+                image = image.resize(
+                    (max(1, round(image.width * scale)), max(1, round(image.height * scale))),
+                    Image.Resampling.LANCZOS,
+                )
+
+            # Re-encode progressively until the raw image fits below the cloud
+            # per-image limit. Keep alpha images as PNG throughout.
+            quality = 88
+            for _ in range(10):
+                output = io.BytesIO()
+                if output_format == "PNG":
+                    image.save(output, format=output_format, optimize=True)
+                else:
+                    image.save(output, format=output_format, quality=quality, optimize=True, progressive=True)
+                data = output.getvalue()
+                if len(data) <= MAX_LOCAL_REFERENCE_IMAGE_BYTES:
+                    return data, mime
+
+                # PNG photos with alpha can still be large after optimization;
+                # resize rather than quantizing so transparency remains exact.
+                if output_format == "JPEG":
+                    quality = max(60, quality - 8)
+                width, height = image.size
+                if min(width, height) <= 256:
+                    break
+                image = image.resize(
+                    (max(1, round(width * 0.82)), max(1, round(height * 0.82))),
+                    Image.Resampling.LANCZOS,
+                )
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"无法读取或处理图片: {image_path}（{exc}）") from exc
+
+    raise ValueError(
+        f"图片压缩后仍超过 {MAX_LOCAL_REFERENCE_IMAGE_BYTES / 1024 / 1024:.0f} MiB，"
+        "请换用更小的图片"
+    )
+
+
+def _image_to_data_uri(image_path: str) -> str:
+    """读取并安全压缩本地图片，转为 data URI；URL 不经过此函数。"""
+    import base64 as b64mod
+    data, mime = _prepare_local_image(image_path)
     b64 = b64mod.b64encode(data).decode()
     return f"data:{mime};base64,{b64}"
 
 
 def _image_to_base64(image_path: str) -> str:
-    """读取本地图片文件，返回纯 base64 字符串"""
+    """读取并安全压缩本地图片，返回纯 base64 字符串。"""
     import base64 as b64mod
-    p = Path(image_path)
-    if not p.exists():
-        raise FileNotFoundError(f"图片文件不存在: {image_path}")
-    return b64mod.b64encode(p.read_bytes()).decode()
+    data, _ = _prepare_local_image(image_path)
+    return b64mod.b64encode(data).decode()
+
+
+async def _get_image_model_params(model: str) -> dict | None:
+    """Best-effort lookup of live image capabilities for one model.
+
+    Parameter discovery must never turn a temporary params-endpoint outage into
+    a total generation outage, so callers can continue with the cloud's own
+    validation when this returns None.
+    """
+    try:
+        result = await _get("/api/models/params")
+    except (httpx.HTTPError, ValueError, TypeError):
+        return None
+    if not isinstance(result, list):
+        return None
+    for item in result:
+        if not isinstance(item, dict):
+            continue
+        if item.get("service") == "image" and item.get("model") == model:
+            return item
+    return None
+
+
+def _normalize_image_size(size: str, model_params: dict | None) -> tuple[str, list[str] | None]:
+    """Normalize ratio aliases and reject sizes absent from live capabilities."""
+    requested = str(size or "1024x1024").strip()
+    lowered = requested.lower()
+    if lowered in KNOWN_UNSUPPORTED_SIZE_ALIASES:
+        raise ValueError(f"不支持尺寸参数“{requested}”，请使用像素尺寸（例如 1024x1024）或 auto")
+
+    configured = model_params.get("sizes") if model_params else None
+    allowed = [str(value).strip() for value in configured or [] if str(value).strip()]
+    allowed_lookup = {value.lower(): value for value in allowed}
+
+    # Accept case-insensitive pixel sizes and auto, but send the exact value
+    # configured by the cloud.
+    if lowered in allowed_lookup:
+        return allowed_lookup[lowered], allowed
+
+    candidates = IMAGE_SIZE_ALIASES.get(lowered)
+    if candidates:
+        for candidate in candidates:
+            if candidate.lower() in allowed_lookup:
+                return allowed_lookup[candidate.lower()], allowed
+        # If the endpoint is temporarily unavailable, or the model does not
+        # publish a sizes list, use a conservative public default for common
+        # ratios. A non-empty live sizes list is authoritative and rejects
+        # aliases that cannot be mapped to it.
+        if not allowed:
+            return candidates[0], allowed or None
+
+    if allowed:
+        display = "、".join(allowed)
+        raise ValueError(f"当前 {model_params.get('model', '该模型')} 不支持 {requested}。当前可用尺寸：{display}")
+    return requested, None
+
+
+def _validate_image_count(n: int) -> int:
+    try:
+        value = int(n)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("n 必须是 1 到 4 之间的整数") from exc
+    if not 1 <= value <= 4:
+        raise ValueError("n 必须是 1 到 4 之间的整数")
+    return value
 
 
 def _collect_reference_images(
@@ -440,6 +591,7 @@ def _collect_reference_images(
     reference_image_path: Optional[str],
     reference_image_urls: Optional[list[str]],
     reference_image_paths: Optional[list[str]],
+    max_images: int = MAX_REFERENCE_IMAGES,
 ) -> list[str]:
     """Translate MCP convenience inputs into the cloud public ``images`` list."""
     images: list[str] = []
@@ -453,8 +605,9 @@ def _collect_reference_images(
     for path in reference_image_paths or []:
         if path and path.strip():
             images.append(_image_to_data_uri(path.strip()))
-    if len(images) > MAX_REFERENCE_IMAGES:
-        raise ValueError(f"最多支持 {MAX_REFERENCE_IMAGES} 张参考图")
+    max_images = min(MAX_REFERENCE_IMAGES, max(1, int(max_images)))
+    if len(images) > max_images:
+        raise ValueError(f"最多支持 {max_images} 张参考图")
     return images
 
 
@@ -483,16 +636,34 @@ async def image_generate(
     if not _load_token():
         return "未登录，请先使用 login(username, password) 登录。"
 
-    body = {"prompt": prompt, "size": size, "n": n, "response_format": "url", "model": model}
     try:
+        model_params = await _get_image_model_params(model)
+        normalized_size, _ = _normalize_image_size(size, model_params)
+        image_count = _validate_image_count(n)
+        max_images = (
+            model_params.get("max_input_images")
+            if model_params and model_params.get("max_input_images") is not None
+            else MAX_REFERENCE_IMAGES
+        )
         images = _collect_reference_images(
             reference_image_url,
             reference_image_path,
             reference_image_urls,
             reference_image_paths,
+            max_images=max_images,
         )
-    except (FileNotFoundError, ValueError) as exc:
+        if images and model_params and model_params.get("supports_image_input") is False:
+            return f"模型 {model} 不支持参考图输入。"
+    except (FileNotFoundError, ValueError, TypeError) as exc:
         return str(exc)
+
+    body = {
+        "prompt": prompt,
+        "size": normalized_size,
+        "n": image_count,
+        "response_format": "url",
+        "model": model,
+    }
     if images:
         # Image generation accepts the OpenAI-style images field;
         # reference_images is an upstream/provider-only field.
@@ -567,15 +738,20 @@ async def image_edit(
         return "未登录，请先使用 login(username, password) 登录。"
 
     try:
+        model_params = await _get_image_model_params(model)
+        normalized_size, _ = _normalize_image_size(size, model_params)
+        image_count = _validate_image_count(n)
+        if model_params and model_params.get("supports_image_input") is False:
+            return f"模型 {model} 不支持参考图输入。"
         b64 = _image_to_base64(image_path)
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ValueError, TypeError) as e:
         return str(e)
 
     body = {
         "prompt": prompt,
         "model": model,
-        "size": size,
-        "n": n,
+        "size": normalized_size,
+        "n": image_count,
         "response_format": "b64_json",
         "image": [b64],
     }
@@ -770,7 +946,14 @@ async def list_models(service: str = "") -> str:
                 parts.append(f"时长:{'/'.join(str(d) for d in durations)}s")
             sizes = info.get("sizes")
             if sizes:
-                parts.append(f"尺寸:{','.join(sizes)}")
+                parts.append(f"尺寸:{','.join(str(value) for value in sizes)}")
+            if svc_name == "image":
+                supports_input = info.get("supports_image_input")
+                if supports_input is not None:
+                    parts.append(f"支持参考图:{'是' if supports_input else '否'}")
+                max_input_images = info.get("max_input_images")
+                if max_input_images is not None:
+                    parts.append(f"最大参考图:{max_input_images}")
             lines.append(" | ".join(parts))
     return "可用模型:" + "\n".join(lines)
 

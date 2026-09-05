@@ -10,7 +10,7 @@ Use the `video-studio` MCP server to call the cloud AI creation service and loca
 ## Core Rules
 
 1. Query before generating: call `list_models(service)` before `video_create` or `image_generate`.
-2. Never guess model params: use the supported sizes, durations, and costs returned by `list_models`.
+2. Never guess model params: use the supported sizes, durations, and costs returned by `list_models`. Image generation/editing also rechecks live sizes from `/api/models/params` immediately before sending.
 3. Confirm choices before spending credits.
 4. Check balance before generation with `check_balance()`.
 5. Poll video jobs calmly and report progress.
@@ -41,6 +41,8 @@ Generation tools use OpenAI/New API style fields:
 - Image: `model`, `prompt`, `size`, `n`, optional reference image inputs.
 - Video: `model`, `prompt`, `size`, `seconds`, and optional `input_reference`.
 - Image: `model`, `prompt`, `size`, `n`, and optional `images` for reference-image generation.
+- Image `size` accepts the live pixel values and `auto` when advertised. Common ratio aliases are normalized locally; unsupported `4K`, `2K`, or arbitrary pixel sizes are rejected before a billed request.
+- Local reference images are compressed without touching the original. Alpha images stay PNG; opaque images use JPEG. The prepared payload is capped at 7 MiB and 4096 px longest edge.
 
 MCP convenience arguments such as `reference_image_url` and `reference_image_path` are converted internally to the public fields above. Do not send removed client fields such as `aspect_ratio`, `resolution`, `image_size`, `reference_image`, `reference_images`, or `metadata`.
 

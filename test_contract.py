@@ -29,6 +29,19 @@ async def main():
         return {"data": [{"url": "https://cdn.example/image.png"}]}
 
     async def fake_get(path):
+        if path == "/api/models/params":
+            return [{
+                "service": "image",
+                "model": "gpt-image-2",
+                "cost": 20,
+                "sizes": [
+                    "1024x1024", "1536x1024", "1024x1536", "1792x1024",
+                    "1024x1792", "2048x2048", "2048x1152", "1152x2048",
+                    "2560x1440", "1440x2560", "auto",
+                ],
+                "supports_image_input": True,
+                "max_input_images": 9,
+            }]
         if path == "/api/credits/costs":
             return {"list": [{"service": "image", "model": "gpt-image-2", "cost": 20}], "image": 20}
         if path == "/api/credits/balance":
@@ -70,12 +83,63 @@ async def main():
         assert len(body["images"]) == 9
         assert "reference_images" not in body
 
+        ratio_result = await server.image_generate(
+            "test prompt",
+            model="gpt-image-2",
+            size="16:9",
+        )
+        assert "计费回执" in ratio_result
+        path, body = calls.pop()
+        assert body["size"] == "2048x1152"
+
+        auto_result = await server.image_generate(
+            "test prompt",
+            model="gpt-image-2",
+            size="auto",
+        )
+        assert "计费回执" in auto_result
+        path, body = calls.pop()
+        assert body["size"] == "auto"
+
+        unsupported = await server.image_generate(
+            "test prompt",
+            model="gpt-image-2",
+            size="1920x1080",
+        )
+        assert "不支持 1920x1080" in unsupported
+        assert not calls
+
+        unsupported_alias = await server.image_generate(
+            "test prompt",
+            model="gpt-image-2",
+            size="4K",
+        )
+        assert "不支持尺寸参数“4K”" in unsupported_alias
+        assert not calls
+
         too_many = await server.image_generate(
             "test prompt",
             reference_image_urls=[f"https://example.com/{i}.png" for i in range(10)],
         )
         assert "最多支持 9 张参考图" in too_many
         assert not calls
+
+        # Local image preparation is bounded and preserves transparency.
+        from PIL import Image
+        import base64
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp_dir:
+            image_path = __import__("pathlib").Path(temp_dir) / "transparent.png"
+            transparent = Image.new("RGBA", (5000, 5000), (255, 0, 0, 0))
+            transparent.save(image_path, format="PNG")
+            uri = server._image_to_data_uri(str(image_path))
+            assert uri.startswith("data:image/png;base64,")
+            prepared = base64.b64decode(uri.split(",", 1)[1])
+            assert len(prepared) <= server.MAX_LOCAL_REFERENCE_IMAGE_BYTES
+            with Image.open(__import__("io").BytesIO(prepared)) as roundtrip:
+                assert roundtrip.mode == "RGBA"
+                assert max(roundtrip.size) <= server.MAX_LOCAL_REFERENCE_IMAGE_DIMENSION
+
         print("contract_mapping: PASS")
     finally:
         server._load_token = original_token
