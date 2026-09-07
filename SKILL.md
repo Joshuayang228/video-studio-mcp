@@ -10,7 +10,7 @@ Use the `video-studio` MCP server to call the cloud AI creation service and loca
 ## Core Rules
 
 1. Query before generating: call `list_models(service)` before `video_create` or `image_generate`.
-2. Never guess model params: use the supported sizes, durations, and costs returned by `list_models`. Image generation/editing also rechecks live sizes from `/api/models/params` immediately before sending.
+2. Never guess model params: use the supported durations and costs returned by `list_models`. Image sizes use the generic pixel contract below rather than a model preset allowlist.
 3. Confirm choices before spending credits.
 4. Check balance before generation with `check_balance()`.
 5. Poll video jobs calmly and report progress.
@@ -40,8 +40,8 @@ Generation tools use OpenAI/New API style fields:
 
 - Image: `model`, `prompt`, `size`, `n`, optional reference image inputs.
 - Video: `model`, `prompt`, `size`, `seconds`, and optional `input_reference`.
-- Image: `model`, `prompt`, `size`, `n`, and optional `images` for reference-image generation.
-- Image `size` accepts the live pixel values and `auto` when advertised. Common ratio aliases are normalized locally; unsupported `4K`, `2K`, or arbitrary pixel sizes are rejected before a billed request.
+- Image: `model`, `prompt`, `size`, `n`, and optional `images` for reference-image generation. The same endpoint selects text-to-image or image-to-image based on whether references are present.
+- Image `size` accepts `auto` or any `宽x高` pixel size whose dimensions are 16-aligned and no larger than 4096x4096. Common ratio aliases are normalized locally; named `2K`/`4K` values are not sent as public parameters.
 - Local reference images are compressed without touching the original. Alpha images stay PNG; opaque images use JPEG. The prepared payload is capped at 7 MiB and 4096 px longest edge.
 
 MCP convenience arguments such as `reference_image_url` and `reference_image_path` are converted internally to the public fields above. Do not send removed client fields such as `aspect_ratio`, `resolution`, `image_size`, `reference_image`, `reference_images`, or `metadata`.
@@ -57,8 +57,7 @@ MCP convenience arguments such as `reference_image_url` and `reference_image_pat
 | `video_create(prompt, model, seconds?, size?, reference_image_url?, reference_image_path?)` | Create a video; reference arguments map to `input_reference`; response includes a pending billing receipt |
 | `video_status(video_id)` | Poll video status and settle/report the video ticket at terminal state |
 | `video_download(video_id)` | Get the generated video download URL |
-| `image_generate(prompt, model?, size?, n?, reference_image_url?, reference_image_path?, reference_image_urls?, reference_image_paths?)` | Generate an image with up to 9 references; arguments map to `images` and response includes a billing receipt |
-| `image_edit(image_path, prompt, model?, size?, n?)` | Edit a local image; response includes a billing receipt |
+| `image_generate(prompt, model?, size?, n?, reference_image_url?, reference_image_path?, reference_image_urls?, reference_image_paths?)` | Unified image generation/editing; omit references for text-to-image or pass up to 9 references |
 | `video_analyze(video_url, prompt?)` | Analyze a video through dispatch request/report; response includes a billing receipt |
 | `chat(message, model?)` | Chat/copywriting helper; response includes a billing receipt |
 | `download_video(url)` | Download a Douyin/Xiaohongshu video locally |

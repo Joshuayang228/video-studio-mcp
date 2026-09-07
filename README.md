@@ -50,8 +50,7 @@ Login to video-studio with username xxx and password xxx.
 | `video_create` | Create an AI video | Yes (pre-charge) | Yes; pending settlement |
 | `video_status` | Poll video generation progress | No | On terminal settlement/refund |
 | `video_download` | Get video download URL | No | No |
-| `image_generate` | Generate an AI image, with up to 9 reference images | Yes | Yes |
-| `image_edit` | Edit a local image | Yes | Yes |
+| `image_generate` | Unified image generation/editing; omit or include up to 9 reference images | Yes | Yes |
 | `video_analyze` | Analyze video content | Yes (dispatch ticket) | Yes |
 | `chat` | Chat/copywriting helper | Yes | Yes |
 | `download_video` | Download Douyin/Xiaohongshu content locally | No | No |
@@ -83,8 +82,8 @@ For the complete lifecycle and troubleshooting guidance, see [`docs/billing.md`]
 
 MCP follows the same client contract as frontend, local backend, and future CLI clients:
 
-- Image requests use OpenAI-style fields such as `model`, `prompt`, `size`, `n`, and `images` for reference-image generation (up to 9 references).
-- Before image generation/editing, MCP reads `/api/models/params` and validates the selected model's live sizes. Common aliases `1:1`, `16:9`, `9:16`, `3:2`, and `2:3` are converted to the configured pixel size; `auto` is passed through only when the model advertises it. Unsupported values such as `1920x1080` or `4K` are rejected locally with the available-size list.
+- Image requests use OpenAI-style fields such as `model`, `prompt`, `size`, `n`, and optional `images` for reference-image generation (up to 9 references). The single public endpoint `/api/v1/images/generations` selects text-to-image when no images are supplied and the image-input workflow when images are supplied.
+- Before image generation, MCP validates the generic size contract: `auto` or any `宽x高` pixel size with both dimensions divisible by 16 and no larger than 4096x4096. Common ratio aliases are convenience inputs; they are converted to pixel values. The model preset list is informational, not an allowlist.
 - Local reference images are prepared in memory and never overwrite the source file. Opaque images are compressed as JPEG; images with alpha remain PNG. The MCP caps the prepared image at 7 MiB and 4096 px on the longest edge, keeping it below the cloud's 8 MiB public-reference limit.
 - Video requests use OpenAI-style fields such as `model`, `prompt`, `size`, `seconds`, and `input_reference`.
 - Cloud normalizes those fields into canonical routing params and then applies provider `field_mapping`.

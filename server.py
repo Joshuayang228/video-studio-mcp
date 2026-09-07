@@ -542,38 +542,35 @@ async def _get_image_model_params(model: str) -> dict | None:
     return None
 
 
-def _normalize_image_size(size: str, model_params: dict | None) -> tuple[str, list[str] | None]:
-    """Normalize ratio aliases and reject sizes absent from live capabilities."""
+def _normalize_image_size(size: str, model_params: dict | None = None) -> tuple[str, list[str] | None]:
+    """Validate generic public image dimensions without model-size coupling.
+
+    MCP is intentionally more flexible than a preset-based frontend. The cloud
+    still receives a valid public size, but it is not restricted to the current
+    union returned by `/api/models/params`.
+    """
     requested = str(size or "1024x1024").strip()
     lowered = requested.lower()
-    if lowered in KNOWN_UNSUPPORTED_SIZE_ALIASES:
-        raise ValueError(f"不支持尺寸参数“{requested}”，请使用像素尺寸（例如 1024x1024）或 auto")
-
-    configured = model_params.get("sizes") if model_params else None
-    allowed = [str(value).strip() for value in configured or [] if str(value).strip()]
-    allowed_lookup = {value.lower(): value for value in allowed}
-
-    # Accept case-insensitive pixel sizes and auto, but send the exact value
-    # configured by the cloud.
-    if lowered in allowed_lookup:
-        return allowed_lookup[lowered], allowed
-
     candidates = IMAGE_SIZE_ALIASES.get(lowered)
     if candidates:
-        for candidate in candidates:
-            if candidate.lower() in allowed_lookup:
-                return allowed_lookup[candidate.lower()], allowed
-        # If the endpoint is temporarily unavailable, or the model does not
-        # publish a sizes list, use a conservative public default for common
-        # ratios. A non-empty live sizes list is authoritative and rejects
-        # aliases that cannot be mapped to it.
-        if not allowed:
-            return candidates[0], allowed or None
-
-    if allowed:
-        display = "、".join(allowed)
-        raise ValueError(f"当前 {model_params.get('model', '该模型')} 不支持 {requested}。当前可用尺寸：{display}")
-    return requested, None
+        return candidates[0], None
+    if lowered == "auto":
+        return "auto", None
+    if "x" not in lowered:
+        raise ValueError(
+            f"尺寸“{requested}”格式不正确，请使用宽x高像素（宽高均为 16 的倍数，最大 4096x4096）或 auto"
+        )
+    width_text, height_text = lowered.split("x", 1)
+    if not width_text.isdigit() or not height_text.isdigit():
+        raise ValueError(
+            f"尺寸“{requested}”格式不正确，请使用宽x高像素（例如 2048x1152）"
+        )
+    width, height = int(width_text), int(height_text)
+    if not (16 <= width <= 4096 and 16 <= height <= 4096):
+        raise ValueError(f"尺寸“{requested}”不能超过 4096x4096，且宽高不能小于 16")
+    if width % 16 or height % 16:
+        raise ValueError(f"尺寸“{requested}”不合法，宽和高都必须是 16 的倍数")
+    return f"{width}x{height}", None
 
 
 def _validate_image_count(n: int) -> int:
@@ -638,7 +635,7 @@ async def image_generate(
 
     try:
         model_params = await _get_image_model_params(model)
-        normalized_size, _ = _normalize_image_size(size, model_params)
+        normalized_size, _ = _normalize_image_size(size)
         image_count = _validate_image_count(n)
         max_images = (
             model_params.get("max_input_images")
@@ -717,7 +714,6 @@ async def image_generate(
     return f"生成完成！共 {len(data)} 张图片:\n" + "\n".join(outputs) + "\n" + receipt
 
 
-@mcp.tool()
 async def image_edit(
     image_path: str,
     prompt: str,
@@ -725,74 +721,14 @@ async def image_edit(
     size: str = "1024x1024",
     n: int = 1,
 ) -> str:
-    """编辑/修改本地图片（图生图）。基于已有图片进行修改、变体、风格转换等。
-
-    参数：
-    - image_path: 本地图片文件路径（如 "C:/Users/xxx/photo.png"）
-    - prompt: 编辑指令（如 "把背景换成海边"、"转为水彩风格"）
-    - model: 模型名称（默认 gpt-image-2）
-    - size: 输出尺寸（gpt-image-2 支持任意 16 倍数分辨率）
-    - n: 生成数量（1-4）
-    """
-    if not _load_token():
-        return "未登录，请先使用 login(username, password) 登录。"
-
-    try:
-        model_params = await _get_image_model_params(model)
-        normalized_size, _ = _normalize_image_size(size, model_params)
-        image_count = _validate_image_count(n)
-        if model_params and model_params.get("supports_image_input") is False:
-            return f"模型 {model} 不支持参考图输入。"
-        b64 = _image_to_base64(image_path)
-    except (FileNotFoundError, ValueError, TypeError) as e:
-        return str(e)
-
-    body = {
-        "prompt": prompt,
-        "model": model,
-        "size": normalized_size,
-        "n": image_count,
-        "response_format": "b64_json",
-        "image": [b64],
-    }
-
-    result = await _post_sse("/api/v1/images/edits", body)
-    if result.get("error"):
-        receipt = await _credit_receipt("image", model, outcome="failed")
-        return f"编辑失败: {result.get('detail', '未知错误')}\n{receipt}"
-
-    data = result.get("data", [])
-    if not data:
-        receipt = await _credit_receipt("image", model, outcome="failed")
-        return (
-            f"编辑失败: 未返回图片数据。原始响应: {json.dumps(result, ensure_ascii=False)[:300]}\n"
-            f"{receipt}"
-        )
-
-    import base64 as b64mod
-    from datetime import datetime
-    output_dir = Path(__file__).parent / "output"
-    output_dir.mkdir(exist_ok=True)
-
-    outputs = []
-    for i, item in enumerate(data):
-        b64_data = item.get("b64_json", "")
-        url = item.get("url", "")
-        if url and url.startswith("data:") and ";base64," in url:
-            b64_data = url.split(";base64,", 1)[1]
-        if b64_data:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            filename = f"edit_{timestamp}_{i+1}.png"
-            filepath = output_dir / filename
-            filepath.write_bytes(b64mod.b64decode(b64_data))
-            outputs.append(f"  {i+1}. 已保存到: {filepath.resolve()}")
-        elif url:
-            outputs.append(f"  {i+1}. {url}")
-        else:
-            outputs.append(f"  {i+1}. [无法解析]")
-
-    receipt = await _credit_receipt("image", model, outcome="success")
-    return f"编辑完成！共 {len(data)} 张图片:\n" + "\n".join(outputs) + "\n" + receipt
+    """Backward-compatible Python wrapper; the MCP public tool is image_generate."""
+    return await image_generate(
+        prompt=prompt,
+        model=model,
+        size=size,
+        n=n,
+        reference_image_path=image_path,
+    )
 
 
 # ──────────────────────── 视频分析 ────────────────────────

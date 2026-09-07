@@ -101,12 +101,21 @@ async def main():
         path, body = calls.pop()
         assert body["size"] == "auto"
 
+        arbitrary_result = await server.image_generate(
+            "test prompt",
+            model="gpt-image-2",
+            size="1008x3040",
+        )
+        assert "计费回执" in arbitrary_result
+        path, body = calls.pop()
+        assert body["size"] == "1008x3040"
+
         unsupported = await server.image_generate(
             "test prompt",
             model="gpt-image-2",
-            size="1920x1080",
+            size="1001x1008",
         )
-        assert "不支持 1920x1080" in unsupported
+        assert "16 的倍数" in unsupported
         assert not calls
 
         unsupported_alias = await server.image_generate(
@@ -114,7 +123,7 @@ async def main():
             model="gpt-image-2",
             size="4K",
         )
-        assert "不支持尺寸参数“4K”" in unsupported_alias
+        assert "宽x高像素" in unsupported_alias
         assert not calls
 
         too_many = await server.image_generate(
