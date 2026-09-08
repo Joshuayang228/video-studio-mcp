@@ -47,6 +47,7 @@ Login to video-studio with username xxx and password xxx.
 | `whoami` | Show login and balance status | No | No |
 | `list_models` | List available models and supported params | No | No |
 | `check_balance` | Check remaining credits | No | No |
+| `check_mcp_update` | Check the current MCP version and update policy | No | No |
 | `video_create` | Create an AI video | Yes (pre-charge) | Yes; pending settlement |
 | `video_status` | Poll video generation progress | No | On terminal settlement/refund |
 | `video_download` | Get video download URL | No | No |
@@ -77,6 +78,24 @@ Example:
 ```
 
 For the complete lifecycle and troubleshooting guidance, see [`docs/billing.md`](docs/billing.md) in this repository and [`docs/mcp-and-billing.md`](../docs/mcp-and-billing.md) in the main repository.
+
+## Version and updates
+
+The MCP server has its own semantic version (`MCP_VERSION`) and sends it to the
+cloud as `X-MCP-Version` on every request. The cloud exposes the read-only
+`GET /api/mcp/version` policy endpoint. Cloud responses also carry update
+headers, so billed MCP results can include a version reminder. Run `check_mcp_update()` to compare the
+installed version with the latest/minimum versions and get release notes.
+
+The recommended update is:
+
+```bash
+git pull origin master
+pip install -r requirements.txt --upgrade
+```
+
+Restart the MCP process (or open a new agent session) after updating. The MCP
+server intentionally does not overwrite its own running process or credentials.
 
 ## Generation Contract
 

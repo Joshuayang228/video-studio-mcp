@@ -29,6 +29,13 @@ async def main():
         return {"data": [{"url": "https://cdn.example/image.png"}]}
 
     async def fake_get(path):
+        if path == "/api/mcp/version":
+            return {
+                "latest_version": "0.2.0",
+                "minimum_version": "0.1.0",
+                "update_url": "https://example.com/releases",
+                "release_notes": "test",
+            }
         if path == "/api/models/params":
             return [{
                 "service": "image",
@@ -53,6 +60,9 @@ async def main():
     server._get = fake_get
     try:
         assert server._headers()["X-Client-Source"] == "mcp"
+        assert server._headers()["X-MCP-Version"] == server.MCP_VERSION
+        update_result = await server.check_mcp_update()
+        assert "已是最新版本" in update_result
         video_result = await server.video_create(
             "test prompt",
             model="veo3.1",

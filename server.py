@@ -24,7 +24,10 @@ MAX_REFERENCE_IMAGES = 9
 MAX_LOCAL_REFERENCE_IMAGE_BYTES = 7 * 1024 * 1024
 MAX_LOCAL_REFERENCE_IMAGE_DIMENSION = 4096
 CLIENT_SOURCE = "mcp"
+VERSION_FILE = Path(__file__).parent / "VERSION"
+MCP_VERSION = (VERSION_FILE.read_text(encoding="utf-8").strip() if VERSION_FILE.exists() else "0.2.0")
 ENV_FILE = Path(__file__).parent / ".env"
+_mcp_update_notice = ""
 
 
 def _load_env_value(name: str) -> str:
@@ -108,7 +111,19 @@ def _headers() -> dict:
         "Content-Type": "application/json",
         # Cloud uses this for observability only; it is not an auth signal.
         "X-Client-Source": CLIENT_SOURCE,
+        "X-MCP-Version": MCP_VERSION,
     }
+
+
+def _capture_mcp_update_headers(response) -> None:
+    """Keep the cloud release hint for the next user-visible billed receipt."""
+    global _mcp_update_notice
+    status = str(response.headers.get("X-MCP-Update-Status", "")) if getattr(response, "headers", None) else ""
+    latest = str(response.headers.get("X-MCP-Latest-Version", "")) if getattr(response, "headers", None) else ""
+    if status == "required":
+        _mcp_update_notice = f"当前 MCP 版本过低，必须更新到 {latest} 或更高版本"
+    elif status == "available":
+        _mcp_update_notice = f"MCP 有可用更新，最新版本为 {latest}"
 
 
 async def _post(path: str, body: dict) -> dict:
@@ -117,6 +132,7 @@ async def _post(path: str, body: dict) -> dict:
     for attempt in range(2):
         async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
             resp = await client.post(url, json=body, headers=_headers())
+        _capture_mcp_update_headers(resp)
         if resp.status_code == 401 and attempt == 0 and await _refresh_access_token():
             continue
         if resp.status_code >= 400:
@@ -130,6 +146,7 @@ async def _post_sse_once(path: str, body: dict) -> dict:
     url = f"{CLOUD_BASE_URL}{path}"
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
         async with client.stream("POST", url, json=body, headers=_headers()) as resp:
+            _capture_mcp_update_headers(resp)
             if resp.status_code >= 400:
                 text = await resp.aread()
                 return {"error": True, "status_code": resp.status_code, "detail": text.decode("utf-8", errors="replace")[:500]}
@@ -163,6 +180,7 @@ async def _get(path: str) -> dict:
     for attempt in range(2):
         async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
             resp = await client.get(url, headers=_headers())
+        _capture_mcp_update_headers(resp)
         if resp.status_code == 401 and attempt == 0 and await _refresh_access_token():
             continue
         if resp.status_code >= 400:
@@ -222,6 +240,8 @@ async def _credit_receipt(
         parts.append(f"当前余额={credits_remaining}积分")
     else:
         parts.append("当前余额查询失败，请稍后调用 check_balance()")
+    if _mcp_update_notice:
+        parts.append(f"版本提醒={_mcp_update_notice}，请调用 check_mcp_update() 查看更新方式")
     return "；".join(parts) + "。"
 
 
@@ -834,6 +854,36 @@ async def chat(message: str, model: str = "") -> str:
 
 
 # ──────────────────────── 辅助工具 ────────────────────────
+
+
+def _version_tuple(value: str) -> tuple[int, ...]:
+    parts = []
+    for part in str(value or "").strip().lstrip("v").split("."):
+        digits = "".join(ch for ch in part if ch.isdigit())
+        parts.append(int(digits or 0))
+    return tuple((parts + [0, 0, 0])[:3])
+
+
+@mcp.tool()
+async def check_mcp_update() -> str:
+    """检查 MCP 是否有可用更新。不会修改本地文件或自动重启进程。"""
+    result = await _get("/api/mcp/version")
+    if isinstance(result, dict) and result.get("error"):
+        return f"版本检查失败: {result.get('detail', '未知错误')}"
+    latest = str(result.get("latest_version") or MCP_VERSION)
+    minimum = str(result.get("minimum_version") or MCP_VERSION)
+    if _version_tuple(MCP_VERSION) < _version_tuple(minimum):
+        state = "必须更新"
+    elif _version_tuple(MCP_VERSION) < _version_tuple(latest):
+        state = "有可用更新"
+    else:
+        state = "已是最新版本"
+    lines = [f"当前 MCP 版本: {MCP_VERSION}", f"最新版本: {latest}", f"状态: {state}"]
+    if result.get("update_url"):
+        lines.append(f"更新地址: {result['update_url']}")
+    if result.get("release_notes"):
+        lines.append(f"更新说明: {result['release_notes']}")
+    return "\n".join(lines)
 
 
 @mcp.tool()

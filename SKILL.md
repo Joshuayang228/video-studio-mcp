@@ -17,6 +17,13 @@ Use the `video-studio` MCP server to call the cloud AI creation service and loca
 6. After a billed tool returns, show the `计费回执` to the user. It reports the cloud settlement/refund state and a current balance snapshot.
 7. Do not claim an exact per-request balance when multiple calls are concurrent; use the cloud credit history for reconciliation.
 
+## Version behavior
+
+MCP version is sent as `X-MCP-Version` on every cloud request. Use
+`check_mcp_update()` when the user asks about updates; it is read-only and does
+not modify files. After `git pull` and dependency installation, restart the MCP
+process or open a new agent session.
+
 ## Billing behavior
 
 MCP does not deduct credits locally. The cloud API does it atomically:
@@ -54,6 +61,7 @@ MCP convenience arguments such as `reference_image_url` and `reference_image_pat
 | `whoami()` | Show account and balance status |
 | `list_models(service?)` | List available models and supported params; `service` can be `video`, `image`, `chat`, or `analysis` |
 | `check_balance()` | Check remaining credits |
+| `check_mcp_update()` | Check MCP version and update policy |
 | `video_create(prompt, model, seconds?, size?, reference_image_url?, reference_image_path?)` | Create a video; reference arguments map to `input_reference`; response includes a pending billing receipt |
 | `video_status(video_id)` | Poll video status and settle/report the video ticket at terminal state |
 | `video_download(video_id)` | Get the generated video download URL |
